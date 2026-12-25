@@ -1,5 +1,6 @@
 // オーナーだけが行う操作を、Claude が実行する前に止める PreToolUse hook。判定は owner-only.mjs。
 // 自動開発の作業フォルダでは、main の承認済みのコピーから、引数 auto を付けて呼ぶ。
+import { spawnSync } from "node:child_process";
 import { blockedCommand, blockedTool } from "./owner-only.mjs";
 
 const SHELLS = { Bash: "bash", Monitor: "bash", PowerShell: "powershell" };
@@ -7,12 +8,17 @@ const SHELLS = { Bash: "bash", Monitor: "bash", PowerShell: "powershell" };
 try {
 	let raw = "";
 	for await (const chunk of process.stdin) raw += chunk;
-	const { tool_name: tool, tool_input: input } = JSON.parse(raw);
+	const { tool_name: tool, tool_input: input, cwd } = JSON.parse(raw);
+	const isTag = (name) =>
+		spawnSync("git", ["show-ref", "--verify", "-q", `refs/tags/${name}`], {
+			cwd,
+		}).status === 0;
 	const operation = SHELLS[tool]
 		? blockedCommand(
 				input.command ?? "",
 				SHELLS[tool],
 				process.argv[2] === "auto",
+				isTag,
 			)
 		: blockedTool(tool);
 	if (operation) {

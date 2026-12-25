@@ -1,4 +1,7 @@
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { blockedCommand, blockedTool } from "./owner-only.mjs";
@@ -54,6 +57,17 @@ const BLOCKED = [
 	"git -C ../home-pruner push origin main",
 	"git -c alias.x=push x origin main",
 	"git config alias.x push",
+	"git config core.hooksPath tmp",
+	"git -C ../x config --global user.name x",
+	"git config --unset user.name",
+	// 引用符で分けた名前
+	'g"h" pr merge 12',
+	"g'h' pr merge 12",
+	"npm pub'lish'",
+	"git pu\\sh origin main",
+	'npm "pub"lish',
+	'git pu"sh" origin main',
+	"git con'fig' core.hooksPath tmp",
 	"git config remote.origin.pushurl https://example.com/x.git",
 	"git remote set-url origin https://example.com/x.git",
 	`gh api -X PATCH ${REPO}/git/refs/heads/main -f sha=abc`,
@@ -111,6 +125,10 @@ const ALLOWED = [
 	"git log --grep push --oneline",
 	"git fetch origin main 2>&1 | tail -3",
 	"git config --get remote.origin.url",
+	"git config user.name",
+	"git config --global --get user.name",
+	"git commit -m 'fix: issue-3 : Read the git config'",
+	'grep -rn "it\'s" src',
 	"git config --list --show-origin --name-only",
 	// PRを作るまでの書き込み
 	"git push origin claude/auto-20261226-help",
@@ -147,6 +165,25 @@ describe("Bash", () => {
 	});
 });
 
+test("短い名前がローカルのタグと同じpushは止める", () => {
+	const push = (refspec) =>
+		blockedCommand(
+			`git push origin ${refspec}`,
+			"bash",
+			false,
+			(name) => name === "releases/demo",
+		);
+	for (const refspec of [
+		"releases/demo",
+		"releases/demo:user6m/x",
+		"HEAD:releases/demo",
+	]) {
+		expect(push(refspec)).not.toBeNull();
+	}
+	expect(push("user6m/x")).toBeNull();
+	expect(push("HEAD:refs/heads/releases/demo")).toBeNull();
+});
+
 describe("自動開発の作業フォルダ", () => {
 	test.each([
 		"gh pr create --draft --title x --body-file a.md",
@@ -158,8 +195,8 @@ describe("自動開発の作業フォルダ", () => {
 		expect(blockedCommand(command, "bash", true)).not.toBeNull();
 	});
 	test.each([
-		'node "$AUTO_DEV_DIR/approved/scripts/auto-dev/post.mjs" push claude/auto-x --dry-run',
-		'node "$AUTO_DEV_DIR/approved/scripts/auto-dev/post.mjs" issue chair .auto-dev/a.md "一覧を速くする"',
+		"node ../approved/scripts/auto-dev/post.mjs push claude/auto-x --dry-run",
+		'node ../approved/scripts/auto-dev/post.mjs issue chair .auto-dev/a.md "一覧を速くする"',
 		"git fetch origin",
 		"pnpm test:e2e",
 	])("固定のスクリプトとふだんの作業は止めない: %s", (command) => {
@@ -173,6 +210,8 @@ describe("PowerShell", () => {
 		"GH.EXE pr merge 12",
 		"& gh pr merge 12",
 		"npm publish",
+		"git pu`sh origin main",
+		"npm pub`lish",
 		"git push origin main",
 		"git push origin HEAD:main; if ($?) { echo ok }",
 		"$env:GH_TOKEN = 'x'",
@@ -238,6 +277,25 @@ describe("hookの終了コード", () => {
 		expect(call("Bash", "git status").status).toBe(0);
 		expect(call("Bash", "gh pr ready 1").status).toBe(0);
 		expect(call("Bash", "gh pr ready 1", "auto").status).toBe(2);
+	});
+	test("ローカルにあるタグと同じ名前のpushは 2 で終わる", () => {
+		const cwd = mkdtempSync(join(tmpdir(), "hook-test-"));
+		const git = (...args) => spawnSync("git", args, { cwd });
+		git("init", "-q");
+		const id = "-c user.name=x -c user.email=x@example.invalid".split(" ");
+		git(...id, "commit", "-q", "--allow-empty", "-m", "x");
+		git("tag", "releases/demo");
+		const push = (name) =>
+			run(
+				JSON.stringify({
+					tool_name: "Bash",
+					tool_input: { command: `git push origin ${name}` },
+					cwd,
+				}),
+			).status;
+		expect(push("releases/demo")).toBe(2);
+		expect(push("releases/other")).toBe(0);
+		rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
 	});
 	test("入力を読めないときも止める", () => {
 		expect(run("{").status).toBe(2);

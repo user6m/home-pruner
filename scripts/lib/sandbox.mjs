@@ -5,6 +5,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { cleanEnv } from "./clean-env.mjs";
 
 const DIST = fileURLToPath(new URL("../../dist/main.js", import.meta.url));
 const EXIT_SCREEN = "\x1b[?1049l";
@@ -21,15 +22,14 @@ export class Sandbox {
 			mkdtempSync(join(tmpdir(), "home-pruner-e2e-")),
 		);
 		this.repo = join(this.home, "repo");
-		// GIT_DIR などが残っていると、一時リポジトリではなく手元のリポジトリを操作してしまう。トークンも渡さない
-		this.env = Object.fromEntries(
-			Object.entries(process.env).filter(
-				([key]) => !/^(GIT|GH|GITHUB)_|TOKEN/i.test(key),
-			),
-		);
+		// GIT_DIR などが残っていると、一時リポジトリではなく手元のリポジトリを操作してしまう
+		this.env = cleanEnv();
 		Object.assign(this.env, {
 			HOME: this.home,
 			USERPROFILE: this.home,
+			APPDATA: this.home,
+			LOCALAPPDATA: this.home,
+			GH_CONFIG_DIR: this.home,
 			GIT_CONFIG_GLOBAL: join(this.home, "gitconfig"),
 			GIT_CONFIG_NOSYSTEM: "1",
 			NODE_ENV: "e2e",

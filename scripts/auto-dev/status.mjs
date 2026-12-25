@@ -17,6 +17,7 @@ import {
 	readAll,
 	run,
 	trusted,
+	UNCLEAR,
 	withoutQuotes,
 } from "./github.mjs";
 import { currentRun, RETRO, recentComments } from "./log.mjs";
@@ -125,6 +126,8 @@ export function main(action, path, jq) {
 		account,
 	);
 	const edited = editedByOthers(waiting);
+	const byOwner = waiting.filter(({ node_id: id }) => !edited.has(id));
+	const isUnclear = (comment) => ownerWords(comment) === UNCLEAR;
 	const lastRetro = (log ? recentComments(log, now) : []).findLast(
 		(comment) => trusted(comment) && comment.body.includes(RETRO),
 	);
@@ -144,8 +147,8 @@ export function main(action, path, jq) {
 					state: pullState(pull),
 					branch: pull.head.ref,
 				})),
-				ownerComments: waiting
-					.filter(({ node_id: id }) => !edited.has(id))
+				ownerComments: byOwner
+					.filter((comment) => !isUnclear(comment))
 					.map((comment) => ({
 						id: comment.key,
 						number: comment.number,
@@ -154,6 +157,10 @@ export function main(action, path, jq) {
 						// 引用やコードを除いた。文脈は url で見られるが、除いた部分は指示ではない
 						omitted: withoutQuotes(comment.body) !== comment.body.trim(),
 					})),
+				// 囲みを読み分けられない発言。指示には数えず、オーナーに確かめる
+				unclearComments: byOwner
+					.filter(isUnclear)
+					.map(({ key: id, number, html_url: url }) => ({ id, number, url })),
 				editedByOthers: waiting
 					.filter(({ node_id: id }) => edited.has(id))
 					.map(({ html_url: url }) => url),

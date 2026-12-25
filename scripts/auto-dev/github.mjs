@@ -4,7 +4,7 @@
  * 専用アカウントのログインは、ここから呼ぶ gh だけに渡す。自動開発の Claude、ビルド、テスト、別のAIには渡さない。
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -38,35 +38,44 @@ export const trusted = (item) =>
 export const isOurs = (item, account) =>
 	item.user?.login === account && (item.body ?? "").includes(MARK);
 
-/** 引用とコードブロックを除いた文章。引用は、記号のない続きの行も、空行まで含めて除く */
+/** 囲みを読み分けられず、どこまでがオーナーの言葉か決められない発言。指示には数えない */
+export const UNCLEAR = Symbol("unclear");
+
+/**
+ * 引用とコードブロックを除いた文章。引用は、記号のない続きの行も、空行まで含めて除く。
+ * 囲みは行の先頭から始まるものだけを読む。リストの中、閉じ忘れ、HTMLの囲みは UNCLEAR
+ */
 export function withoutQuotes(body) {
 	const kept = [];
 	let fence = null;
 	let quoted = false;
-	const text = body.replace(/<blockquote[\s\S]*?(<\/blockquote>|$)/gi, "\n");
-	for (const line of text.split(/\r?\n/)) {
-		const mark = line.match(/^[\s>]*(`{3,}|~{3,})/)?.[1];
+	for (const line of body.split(/\r?\n/)) {
+		const mark = line.match(/^(`{3,}(?!.*`)|~{3,})/)?.[1];
 		if (fence) {
-			if (mark?.startsWith(fence)) fence = null;
+			const end = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/)?.[1];
+			if (end?.startsWith(fence)) fence = null;
 		} else if (/^\s*([-*+]\s+|\d+[.)]\s+)*>/.test(line)) quoted = true;
 		else if (line.trim() === "") {
 			quoted = false;
 			kept.push("");
-		} else if (mark) fence = mark;
+		} else if (mark) {
+			fence = mark;
+			quoted = false;
+		} else if (/`{3}|~{3}|<(blockquote|pre|code)\b/i.test(line)) return UNCLEAR;
 		else if (!quoted && !/^( {4}|\t)/.test(line)) kept.push(line);
 	}
-	return kept.join("\n").trim();
+	return fence ? UNCLEAR : kept.join("\n").trim();
 }
 
-/** オーナーの指示として扱う文章。目印、役の名前、Claude の署名があるものや、引用だけのものは null */
+/** オーナーの指示として扱う文章。目印、役の名前、Claude の署名があるものや、引用だけのものは null。読み分けられなければ UNCLEAR */
 export function ownerWords(comment) {
 	const body = comment.body ?? "";
 	if (comment.user?.login !== OWNER || body.includes(MARK)) return null;
 	if (comment.performed_via_github_app?.slug === "claude") return null;
+	const isRole = (role) => body.trimStart().startsWith(`[${role}]`);
+	if (Object.values(ROLES).some(isRole)) return null;
 	const text = withoutQuotes(body);
-	if (Object.values(ROLES).some((role) => text.startsWith(`[${role}]`))) {
-		return null;
-	}
+	if (text === UNCLEAR) return UNCLEAR;
 	if (/Generated (by|with) \[Claude Code\]/.test(text)) return null;
 	return text || null;
 }
@@ -75,9 +84,8 @@ const inActions = () => process.env.GITHUB_ACTIONS === "true";
 
 /** 自動開発のPCにだけあるフォルダ。承認済みのコピー (approved)、ログインの場所、今の回の記録が入る */
 export function stateDir() {
-	const dir = process.env.AUTO_DEV_DIR;
-	if (!dir) throw new Error("AUTO_DEV_DIR がない。自動開発の環境で動かす");
-	return dir;
+	// 普段は、承認済みのコピーの隣。ビルドやテストに場所を教えないよう、環境変数では渡さない (変数はテスト用)
+	return process.env.AUTO_DEV_DIR ?? join(HERE, "..");
 }
 
 const settings = () =>
@@ -86,9 +94,12 @@ const settings = () =>
 /** 専用アカウントのログインだけを使う環境。main の承認済みのコピーから動かしたときにだけ作れる */
 export function loginEnv() {
 	if (inActions()) return process.env;
-	const approved = realpathSync.native(join(stateDir(), "approved"));
-	if (realpathSync.native(HERE) !== approved) {
-		throw new Error(`承認済みのコピー (${approved}) のスクリプトを使う`);
+	const approved = join(stateDir(), "approved");
+	if (
+		!existsSync(approved) ||
+		realpathSync.native(HERE) !== realpathSync.native(approved)
+	) {
+		throw new Error("承認済みのコピー (../approved) のスクリプトを使う");
 	}
 	const env = Object.entries(process.env).filter(
 		([key]) => !/^(GH|GITHUB|GIT)_/i.test(key),

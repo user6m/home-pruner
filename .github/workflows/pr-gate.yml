@@ -30,8 +30,8 @@ jobs:
           persist-credentials: false
 
       - name: Check the pull request
-        # この仕組みを初めて入れるPRでは、main 側にまだスクリプトがない
-        if: hashFiles('scripts/pr-gate.mjs') != ''
+        # 飛ばすのは、判定のスクリプトを初めて入れるPRの、元の main のコミットだけ。ほかでスクリプトがなければ失敗する
+        if: github.event.pull_request.base.sha != 'ebef0b6e0cbdafbd35a9f355db79f85a9fb62756'
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/pr-gate.mjs

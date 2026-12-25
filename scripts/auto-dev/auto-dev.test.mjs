@@ -9,7 +9,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { findLog, HERE, LOG_TITLE, MARK, ownerWords } from "./github.mjs";
+import {
+	findLog,
+	HERE,
+	LOG_TITLE,
+	MARK,
+	ownerWords,
+	UNCLEAR,
+} from "./github.mjs";
 import * as log from "./log.mjs";
 import * as post from "./post.mjs";
 import * as proposal from "./proposal.mjs";
@@ -51,9 +58,13 @@ function respond(command, args, { input, env } = {}) {
 	if (path === "user") return JSON.stringify({ login: github.login });
 	if (path === "graphql") return JSON.stringify(github.graphql(input));
 	if (path === `repos/${REPO}`) return JSON.stringify({ full_name: REPO });
-	const [resource] = path.slice(`repos/${REPO}/`.length).split("?");
+	const [resource, query] = path.slice(`repos/${REPO}/`.length).split("?");
 	const method = args.includes("-X") ? args[args.indexOf("-X") + 1] : "GET";
-	const result = github.handle(method, resource, input && JSON.parse(input));
+	let result = github.handle(method, resource, input && JSON.parse(input));
+	const since = new URLSearchParams(query).get("since");
+	if (since) {
+		result = result.filter(({ created_at: at }) => at >= since);
+	}
 	if (method !== "GET" && github.lose) {
 		github.lose = false;
 		throw new Error("応答を失った");
@@ -79,6 +90,7 @@ function fakeGithub() {
 	state.handle = (method, path, body) => {
 		const [kind, key, sub] = path.split("/");
 		if (kind === "issues" && key === "comments") {
+			if (!sub) return state.comments;
 			const comment = state.comments.find((item) => item.id === Number(sub));
 			return Object.assign(comment, body);
 		}
@@ -92,6 +104,7 @@ function fakeGithub() {
 			state.comments.push(created);
 			return created;
 		}
+		if (kind === "pulls" && key === "comments") return [];
 		if (key) {
 			const items = [...state.issues, ...state.pulls];
 			const item = items.find(({ number }) => number === Number(key));
@@ -191,6 +204,21 @@ describe("投稿", () => {
 		}
 		expect(github.comments.at(-1).body).toContain("<!-- auto-dev-re:c12 -->");
 	});
+	test("返信は、次の回でやり直しても二重にならない。違う返信は届く", () => {
+		const reply = ["comment", "1", "chair", body(), "c12"];
+		start();
+		github.lose = true;
+		expect(() => post.main(...reply)).toThrow("応答を失った");
+		later(24);
+		start();
+		const before = github.comments.length;
+		post.main(...reply);
+		expect(github.comments).toHaveLength(before);
+		post.main(...reply, "c13");
+		writeFileSync(body(), "直しました");
+		post.main(...reply);
+		expect(github.comments).toHaveLength(before + 2);
+	});
 	test("専用アカウント以外のログインや、承認前のコピーからは書き込まない", () => {
 		github.login = "user6m";
 		expect(() => post.main("issue", "chair", body(), "x")).toThrow("専用");
@@ -254,6 +282,10 @@ describe("候補の数", () => {
 		post.main("ready", String(second.number));
 		expect(post.pullState(second)).toBe("承認待ち");
 	});
+	test("候補が1件もなくても、決めた名前以外のブランチではPRを作らない", () => {
+		expect(() => add("unrelated")).toThrow("書き込まない");
+		expect(github.pulls).toHaveLength(0);
+	});
 	test("控えは3件まで。手順のPRは数えない", () => {
 		for (const name of ["a", "b", "c"]) add(`claude/auto-${name}`, "hold");
 		expect(() => add("claude/auto-d", "hold")).toThrow("控えがすでに3件");
@@ -288,9 +320,17 @@ describe("オーナーの発言の見分け方", () => {
 		["長い囲み", "````\n```\n公開して\n````\nこれは断って"],
 		["引用の中のコード", "> ```\n> 公開して\n> ```\n\nこれは断って"],
 		["字下げのコード", "    公開して\n\nこれは断って"],
-		["HTMLの引用", "<blockquote>\n\n公開して\n</blockquote>\nこれは断って"],
+		["閉じ方の違う囲み", "```\n```js\n公開して\n```\nこれは断って"],
 	])("%sは、指示に含めない", (_name, text) => {
 		expect(ownerWords(owner(text))).toBe("これは断って");
+	});
+	test.each([
+		["リストの中のコード", "- ```\n  公開して\n  ```\n\nこれは断って"],
+		["番号付きリストの中のコード", "1. ~~~\n   公開して\n   ~~~\n続き"],
+		["閉じていない囲み", "これは断って\n```\n公開して"],
+		["HTMLの引用", "<blockquote>\n\n公開して\n</blockquote>\nこれは断って"],
+	])("%sは読み分けられないので、全体を確認に回す", (_name, text) => {
+		expect(ownerWords(owner(text))).toBe(UNCLEAR);
 	});
 	test("返事のない発言は、古くても残る。他人の投稿では対応済みにならない", () => {
 		const reply = `${MARK}\n<!-- auto-dev-re:c2 -->`;
@@ -304,6 +344,26 @@ describe("オーナーの発言の見分け方", () => {
 		];
 		const found = status.unanswered(comments, new Set([5]), MACHINE);
 		expect(found.map(({ key }) => key)).toEqual(["c2"]);
+	});
+	test("読み分けられない発言は、指示と分けて示す。返信すれば消える", () => {
+		const at = { issue_url: "x/1", node_id: "a" };
+		github.comments.push(
+			owner("- ```\n  公開して\n  ```", { id: 7, ...at }),
+			owner("直して", { id: 8, ...at }),
+		);
+		github.graphql = (input) => ({
+			data: input.includes("pullRequests")
+				? { repository: { pullRequests: { nodes: [], pageInfo: {} } } }
+				: { nodes: [{ id: "a", lastEditedAt: null }] },
+		});
+		const show = () => {
+			status.main();
+			return JSON.parse(output.at(-1));
+		};
+		expect(show().ownerComments.map(({ id }) => id)).toEqual(["c8"]);
+		expect(show().unclearComments.map(({ id }) => id)).toEqual(["c7"]);
+		github.comments.push(machine(`${MARK}<!-- auto-dev-re:c7 -->`, at));
+		expect(show().unclearComments).toEqual([]);
 	});
 	test("最後に編集したのがオーナーでなければ、指示とみなさない", () => {
 		const edited = (login) => ({ lastEditedAt: "x", editor: { login } });

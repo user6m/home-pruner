@@ -8,8 +8,10 @@
 
 /** これが1つもなければ、調べずに通す */
 const SENSITIVE =
-	/\bgh\b|\bpush\b|send-pack|\bremote\b|\b(un)?publish\b|\bdeprecate\b|dist-tag|release-it|\bstage\b|(api|uploads)\.github\.com|registry\.npmjs\.org|\b(GH|GITHUB|GIT)_(?!AUTHOR_|COMMITTER_)\w+|\bcredential\b|\bpull\/\d+\/(head|merge)\b/i;
+	/\bgh\b|\bpush\b|send-pack|\bremote\b|\b(un)?publish\b|\bdeprecate\b|dist-tag|release-it|\bstage\b|(api|uploads)\.github\.com|registry\.npmjs\.org|\b(GH|GITHUB|GIT)_(?!AUTHOR_|COMMITTER_)\w+|\bcredential\b|\bpull\/\d+\/(head|merge)\b|\bgit\s[^\n;&|]*\bconfig\s/i;
 const UNREADABLE = "読み切れない書き方";
+/** 名前の途中に挟むと、上の照合をすり抜ける記号 */
+const QUOTES = /['"`\\]/g;
 
 const list = (text) => new Set(text.split(" "));
 
@@ -136,7 +138,7 @@ function split(source, shell) {
 	return commands;
 }
 
-function git(args, auto) {
+function git(args, { auto, isTag }) {
 	let i = 0;
 	while (args[i]?.startsWith("-")) {
 		if (args[i] === "-C") i += 2;
@@ -157,9 +159,13 @@ function git(args, auto) {
 		return "ほかの人のPRの取り込み";
 	}
 	if (command === "config") {
-		return /^(--get(-all|-regexp)?|--list|-l|get|list)$/.test(rest[0] ?? "")
-			? null
-			: "gitの設定の変更";
+		const [first = "", ...others] = rest.filter(
+			(arg) => !/^--(global|local|system|worktree|show-origin)$/.test(arg),
+		);
+		const reads =
+			/^(--get(-all|-regexp)?|--list|-l|get|list)$/.test(first) ||
+			(/^\w.*\./.test(first) && others.length === 0);
+		return reads ? null : "gitの設定の変更";
 	}
 	if (command !== "push") {
 		return GIT_SAFE.has(command) ? null : `gitの${command}`;
@@ -177,7 +183,8 @@ function git(args, auto) {
 		more.length === 0 &&
 		/^\w[\w./-]*(:\w[\w./-]*)?$/.test(refspec ?? "") &&
 		/^\w[\w.-]*(\/\w[\w.-]*)+$/.test(target) &&
-		!/^(refs|tags|heads|remotes)\//.test(target);
+		!/^(refs|tags|heads|remotes)\//.test(target) &&
+		!refspec.split(":").some(isTag);
 	return branch
 		? null
 		: "mainやタグ、または送り先が決まらないpush (git push origin <名前>/<内容> の形なら実行できます)";
@@ -217,7 +224,7 @@ function gh(args, auto) {
 	return writes && elsewhere ? "ほかのリポジトリへの書き込み" : null;
 }
 
-function check({ words, dynamic }, auto) {
+function check({ words, dynamic }, context) {
 	const start = words.findIndex((word) => !/^\w+=/.test(word));
 	const settings = start === -1 ? words : words.slice(0, start);
 	if (settings.some((word) => SENSITIVE.test(word))) {
@@ -240,8 +247,8 @@ function check({ words, dynamic }, auto) {
 	}
 	if (!SENSITIVE.test(words.join(" "))) return null;
 	if (dynamic.length > 0) return UNREADABLE;
-	if (program === "git") return git(args, auto);
-	if (program === "gh") return gh(args, auto);
+	if (program === "git") return git(args, context);
+	if (program === "gh") return gh(args, context.auto);
 	if (program === "orca" && args[0] === "orchestration") return null;
 	if (/^(npm|pnpm|yarn|npx|bun|bunx|corepack)$/.test(program)) {
 		const owner = args.some(
@@ -255,13 +262,20 @@ function check({ words, dynamic }, auto) {
 
 /**
  * @param auto 自動開発の作業フォルダか。GitHub への書き込みを、固定のスクリプト経由だけにする
+ * @param isTag ローカルにある、その名前のタグか
  * @returns 止めるべき操作ならその名前、問題なければ null
  */
-export function blockedCommand(command, shell = "bash", auto = false) {
-	if (!SENSITIVE.test(command)) return null;
+export function blockedCommand(
+	command,
+	shell = "bash",
+	auto = false,
+	isTag = () => false,
+) {
+	const plain = command.replace(QUOTES, "");
+	if (!SENSITIVE.test(command) && !SENSITIVE.test(plain)) return null;
 	try {
 		for (const part of split(command, shell)) {
-			const found = check(part, auto);
+			const found = check(part, { auto, isTag });
 			if (found) return found;
 		}
 		return null;
