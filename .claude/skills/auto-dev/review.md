@@ -37,7 +37,7 @@ CI、一時リポジトリでの削除の確認、1回目のレビュー、オ�
 
 ## PRの書き方
 
-題名は [CLAUDE.md](../../../CLAUDE.md) の形にする。本文は `.auto-dev/` のファイルに書き、`post.mjs pr <ブランチ> <ファイル> "<題名>"` で作る。直すときは `post.mjs edit <番号> implementer <ファイル>`。
+題名は [CLAUDE.md](../../../CLAUDE.md) の形にする。本文は `.auto-dev/` のファイルに書き、`post.mjs pr <ブランチ> <ファイル> "<題名>" [hold]` で作る。直すときは `post.mjs edit <番号> implementer <ファイル>`。
 見出しは変えない（`pr-gate` が読む）。
 
 ```markdown

@@ -1,90 +1,133 @@
 /**
- * 今の状況を JSON で示す: 自動開発のPR、まだ返事をしていないオーナーの発言、振り返りの時期。読むだけで、何も書かない。
+ * 今の状況を JSON で示す: 今の回、自動開発のPR、まだ返事をしていないオーナーの発言、振り返りの時期。何も書かない。
  * 数え間違いや、他人の書き込みの取り違えを防ぐため、判定はここで行う。
+ *
+ * status.mjs                    まとめ
+ * status.mjs get <パス> [<jq>]   このリポジトリの REST API を読む。例: status.mjs get pulls/12/files .[].filename
  */
 import {
 	findLog,
+	ghText,
+	graphql,
 	isOurs,
 	machineAccount,
+	OWNER,
 	ownerWords,
 	REPO,
 	readAll,
 	run,
 	trusted,
+	withoutQuotes,
 } from "./github.mjs";
-import { RETRO, recentComments, unfinished } from "./log.mjs";
+import { currentRun, RETRO, recentComments } from "./log.mjs";
+import { isOurPull, pullState } from "./post.mjs";
 
 const DAY = 24 * 60 * 60 * 1000;
 
-/** 自動開発の候補か控えか。名前が同じでも、フォークや書き込み権限のない人のPRは数えない */
-export const isOurPull = (pull) =>
-	trusted(pull) &&
-	pull.head.repo?.full_name === REPO &&
-	/^claude\/auto-/.test(pull.head.ref);
-
-export function pullState(pull) {
-	if (!pull.draft) return "承認待ち";
-	return pull.labels.some(({ name }) => name === "holding")
-		? "控え"
-		: "仕上げ中";
-}
-
 /**
- * オーナーの発言のうち、返事をしていないもの。
+ * オーナーの発言のうち、返事をしていないもの。古さでは除かない。
  * @param threads 自動開発が立てたIssueとPR、運用ログの番号。それ以外の会話には割り込まない
  */
-export function unanswered(comments, threads) {
+export function unanswered(comments, threads, account) {
 	const answered = new Set(
 		comments
-			.filter(isOurs)
+			.filter((comment) => isOurs(comment, account))
 			.flatMap(({ body }) =>
 				[...body.matchAll(/<!-- auto-dev-re:(\w+) -->/g)].map(([, id]) => id),
 			),
 	);
-	return comments.flatMap((comment) => {
-		const text = ownerWords(comment);
-		if (!text || answered.has(comment.key) || !threads.has(comment.number)) {
-			return [];
+	return comments.filter(
+		(comment) =>
+			ownerWords(comment) &&
+			!answered.has(comment.key) &&
+			threads.has(comment.number),
+	);
+}
+
+/** 最後に編集したのがオーナー以外なら、オーナーの言葉とはみなさない。リポジトリに書き込める人は、他人の発言も編集できる */
+export function editedByOthers(comments) {
+	const found = new Set();
+	for (let i = 0; i < comments.length; i += 100) {
+		const ids = comments.slice(i, i + 100).map(({ node_id: id }) => id);
+		const { nodes } = graphql(
+			"query($ids: [ID!]!) { nodes(ids: $ids) { id ... on Comment { lastEditedAt editor { login } } } }",
+			{ ids },
+		);
+		for (const id of ids) {
+			const node = nodes.find((item) => item?.id === id);
+			if (!node || (node.lastEditedAt && node.editor?.login !== OWNER)) {
+				found.add(id);
+			}
 		}
-		const { key, number, html_url: url } = comment;
-		return [{ id: key, number, url, text }];
-	});
+	}
+	return found;
+}
+
+/** オーナーがPRに付けたレビュー。REST ではPRごとに読む必要があるので、まとめて読む */
+export function ownerReviews() {
+	const reviews = [];
+	let after = null;
+	do {
+		const [owner, name] = REPO.split("/");
+		const { pullRequests: page } = graphql(
+			"query($owner: String!, $name: String!, $after: String, $by: String!) { repository(owner: $owner, name: $name) { pullRequests(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { number reviews(last: 50, author: $by) { nodes { id fullDatabaseId body url } } } } } }",
+			{ owner, name, after, by: OWNER },
+		).repository;
+		for (const { number, reviews: found } of page.nodes) {
+			for (const { id, fullDatabaseId, body, url } of found.nodes) {
+				reviews.push({
+					key: `v${fullDatabaseId}`,
+					node_id: id,
+					number,
+					body,
+					html_url: url,
+					user: { login: OWNER },
+				});
+			}
+		}
+		after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+	} while (after);
+	return reviews;
 }
 
 const numberOf = (url) => Number(url.split("/").pop());
+const keyed = (path, prefix, url) =>
+	readAll(`${path}?per_page=100`).map((item) => ({
+		...item,
+		key: `${prefix}${item.id}`,
+		number: numberOf(item[url]),
+	}));
 
-function main() {
+export function main(action, path, jq) {
+	if (action === "get" && path) {
+		const filter = jq ? ["--jq", jq] : [];
+		return console.log(
+			ghText(["api", "-X", "GET", `repos/${REPO}/${path}`, ...filter]),
+		);
+	}
 	const now = Date.now();
 	const account = machineAccount();
-	const since = new Date(now - 30 * DAY).toISOString();
-	const threads = readAll(`issues?state=all&since=${since}&per_page=100`);
-	const pulls = readAll("pulls?state=open&per_page=100").filter(isOurPull);
-	const log = findLog(readAll("issues?state=open&per_page=100"));
-	const comments = [
-		...readAll(`issues/comments?since=${since}&per_page=100`).map((item) => ({
-			...item,
-			key: `c${item.id}`,
-			number: numberOf(item.issue_url),
-		})),
-		...readAll(`pulls/comments?since=${since}&per_page=100`).map((item) => ({
-			...item,
-			key: `r${item.id}`,
-			number: numberOf(item.pull_request_url),
-		})),
-		...pulls.flatMap((pull) =>
-			readAll(`pulls/${pull.number}/reviews?per_page=100`).map((item) => ({
-				...item,
-				key: `v${item.id}`,
-				number: pull.number,
-			})),
-		),
-	];
-	const runs = log ? recentComments(log, now) : [];
-	const lastRetro = runs.findLast(
-		(comment) => isOurs(comment) && comment.body.includes(RETRO),
+	const threads = readAll("issues?state=all&per_page=100");
+	const pulls = readAll("pulls?state=open&per_page=100").filter((pull) =>
+		isOurPull(pull, account),
 	);
-	const ours = new Set(threads.filter(isOurs).map(({ number }) => number));
-	if (log) ours.add(log.number);
+	const log = findLog(threads.filter(({ state }) => state === "open"));
+	const ours = threads.filter((item) => isOurs(item, account));
+	const numbers = new Set(ours.map(({ number }) => number));
+	if (log) numbers.add(log.number);
+	const waiting = unanswered(
+		[
+			...keyed("issues/comments", "c", "issue_url"),
+			...keyed("pulls/comments", "r", "pull_request_url"),
+			...ownerReviews(),
+		],
+		numbers,
+		account,
+	);
+	const edited = editedByOthers(waiting);
+	const lastRetro = (log ? recentComments(log, now) : []).findLast(
+		(comment) => trusted(comment) && comment.body.includes(RETRO),
+	);
 	const summary = ({ number, title, html_url: url }) => ({
 		number,
 		title,
@@ -94,33 +137,37 @@ function main() {
 		JSON.stringify(
 			{
 				account,
-				log: log && {
-					number: log.number,
-					running: !!unfinished(runs, now).active,
-				},
+				log: log?.number ?? null,
+				run: currentRun(),
 				pulls: pulls.map((pull) => ({
 					...summary(pull),
 					state: pullState(pull),
 					branch: pull.head.ref,
 				})),
-				ownerComments: unanswered(comments, ours),
-				rejectedPulls: threads
+				ownerComments: waiting
+					.filter(({ node_id: id }) => !edited.has(id))
+					.map((comment) => ({
+						id: comment.key,
+						number: comment.number,
+						url: comment.html_url,
+						text: ownerWords(comment),
+						// 引用やコードを除いた。文脈は url で見られるが、除いた部分は指示ではない
+						omitted: withoutQuotes(comment.body) !== comment.body.trim(),
+					})),
+				editedByOthers: waiting
+					.filter(({ node_id: id }) => edited.has(id))
+					.map(({ html_url: url }) => url),
+				rejectedPulls: ours
 					.filter(
 						(item) =>
 							item.pull_request &&
-							isOurs(item) &&
 							item.state === "closed" &&
-							!item.pull_request.merged_at,
+							!item.pull_request.merged_at &&
+							now - Date.parse(item.closed_at) < 30 * DAY,
 					)
 					.map(summary),
-				openProposals: threads
-					.filter(
-						(item) =>
-							!item.pull_request &&
-							isOurs(item) &&
-							item.state === "open" &&
-							item.number !== log?.number,
-					)
+				openProposals: ours
+					.filter((item) => !item.pull_request && item.state === "open")
 					.map((item) => ({
 						...summary(item),
 						labels: item.labels.map(({ name }) => name),

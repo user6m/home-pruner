@@ -10,6 +10,7 @@ on:
 permissions:
   contents: read
   issues: read
+  pull-requests: read
 
 concurrency:
   group: pr-gate-${{ github.event.pull_request.number }}
@@ -21,13 +22,16 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Checkout repository
+      # 判定には main 側のスクリプトを使い、PR側のコードは取り出さない。PRが自分の判定を変えられないようにする
+      - name: Checkout the base branch
         uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
       - name: Check the pull request
+        # この仕組みを初めて入れるPRでは、main 側にまだスクリプトがない
+        if: hashFiles('scripts/pr-gate.mjs') != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/pr-gate.mjs

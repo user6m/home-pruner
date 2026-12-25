@@ -3,9 +3,8 @@
  *
  * マージするのはいつもオーナーなので、これは承認の代わりではなく、見落としを防ぐためのもの。
  */
-import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
-import { MARK, read, run } from "./auto-dev/github.mjs";
+import { MARK, REPO, read, readAll, run } from "./auto-dev/github.mjs";
 import { refusal } from "./auto-dev/proposal.mjs";
 
 const AUTO_BRANCH = /^claude\/auto-/;
@@ -81,7 +80,9 @@ export function problems({ branch, title, body, files }) {
 		PROTECTED.some((pattern) => pattern.test(file)),
 	);
 	if (forbidden.length > 0) {
-		found.push(`自動開発では変えないファイルがある: ${forbidden.join(", ")}`);
+		found.push(
+			`自動開発では変えないファイルがある: ${forbidden.map(shown).join(", ")}`,
+		);
 	}
 	if (
 		files.some((file) => file.startsWith("src/") && !TEST.test(file)) &&
@@ -95,33 +96,33 @@ export function problems({ branch, title, body, files }) {
 	return found;
 }
 
-function git(...args) {
-	return execFileSync("git", args, { encoding: "utf8" });
-}
+/** 実行結果の表示に使う。名前に記号や改行を混ぜて、判定の表示を変えられないようにする */
+export const shown = (file) => file.replace(/[^\p{L}\p{N}_./@+ -]/gu, "?");
 
-function main() {
+export function main() {
 	const { GITHUB_EVENT_PATH, GITHUB_STEP_SUMMARY } = process.env;
 	const { pull_request: pull } = JSON.parse(
 		readFileSync(GITHUB_EVENT_PATH, "utf8"),
 	);
-	const [base, head] = [pull.base.sha, pull.head.sha];
-	const from = git("merge-base", base, head).trim();
-	// 名前を変えただけのファイルも、元と先の両方を見る
-	const files = git("diff", "--name-only", "--no-renames", "-z", from, head)
-		.split("\0")
-		.filter(Boolean);
+	// PR側のコードは取り出さず、変わったファイルの名前だけを読む。名前を変えたものは、元と先の両方を見る
+	const files = readAll(`pulls/${pull.number}/files?per_page=100`).flatMap(
+		({ filename, previous_filename: before }) =>
+			before ? [filename, before] : [filename],
+	);
+	// フォークが同じ名前のブランチを使っても、自動開発のPRとはみなさない
+	const branch = pull.head.repo?.full_name === REPO ? pull.head.ref : "";
 	const change = { title: pull.title, body: pull.body ?? "" };
-	const found = problems({ ...change, branch: pull.head.ref, files });
-	const issue = AUTO_BRANCH.test(pull.head.ref) && linkedIssue(change);
+	const found = problems({ ...change, branch, files });
+	const issue = AUTO_BRANCH.test(branch) && linkedIssue(change);
 	if (issue) {
-		const reason = refusal(read(`issues/${issue}`));
+		const reason = refusal(read(`issues/${issue}`), pull.user.login);
 		if (reason) found.push(`#${issue} は実装してよい提案ではない: ${reason}`);
 	}
 	const deletion = deletionFiles(files);
 	const list = (items) => items.map((text) => `- ${text}`).join("\n");
 	const report = [
 		deletion.length > 0
-			? `## ⚠️ 削除に関わる変更\n\n${list(deletion.map((file) => `\`${file}\``))}`
+			? `## ⚠️ 削除に関わる変更\n\n${list(deletion.map((file) => `\`${shown(file)}\``))}`
 			: "## 削除に関わる変更はありません",
 		found.length > 0
 			? `## 直すべき点\n\n${list(found)}`

@@ -1,11 +1,19 @@
-/** 自動開発のスクリプトが共有する、GitHub の読み書きと「誰の発言か」の見分け方 */
+/**
+ * 自動開発のスクリプトが共有する、GitHub の読み書きと「誰の発言か」の見分け方。
+ *
+ * 専用アカウントのログインは、ここから呼ぶ gh だけに渡す。自動開発の Claude、ビルド、テスト、別のAIには渡さない。
+ */
 import { execFileSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const OWNER = "user6m";
 export const REPO = "user6m/home-pruner";
 export const MARK = "<!-- auto-dev -->";
 export const LOG_TITLE = "自動開発 運用ログ";
+/** このファイルがあるリポジトリの場所 */
+export const HERE = fileURLToPath(new URL("../..", import.meta.url));
 
 export const ROLES = {
 	organizer: "🧹整理するPO",
@@ -22,27 +30,40 @@ export const ROLES = {
 	legal: "📜法務レビュー役",
 };
 
-/** このリポジトリに書き込める人の投稿か。書き込めるのは、オーナーと自動開発の専用アカウントだけ */
+/** このリポジトリに書き込める人の投稿か */
 export const trusted = (item) =>
 	["OWNER", "COLLABORATOR"].includes(item.author_association);
 
-/** 自動開発が書いたもの */
-export const isOurs = (item) =>
-	trusted(item) && (item.body ?? "").includes(MARK);
+/** 専用アカウントが、post.mjs か log.mjs で書いたもの */
+export const isOurs = (item, account) =>
+	item.user?.login === account && (item.body ?? "").includes(MARK);
 
-/**
- * オーナーの指示として扱う文章。指示でなければ null。
- * 目印、役の名前、Claude の署名のどれかがあれば、オーナーの発言ではない。引用された文章も指示に含めない。
- */
+/** 引用とコードブロックを除いた文章。引用は、記号のない続きの行も、空行まで含めて除く */
+export function withoutQuotes(body) {
+	const kept = [];
+	let fence = null;
+	let quoted = false;
+	const text = body.replace(/<blockquote[\s\S]*?(<\/blockquote>|$)/gi, "\n");
+	for (const line of text.split(/\r?\n/)) {
+		const mark = line.match(/^[\s>]*(`{3,}|~{3,})/)?.[1];
+		if (fence) {
+			if (mark?.startsWith(fence)) fence = null;
+		} else if (/^\s*([-*+]\s+|\d+[.)]\s+)*>/.test(line)) quoted = true;
+		else if (line.trim() === "") {
+			quoted = false;
+			kept.push("");
+		} else if (mark) fence = mark;
+		else if (!quoted && !/^( {4}|\t)/.test(line)) kept.push(line);
+	}
+	return kept.join("\n").trim();
+}
+
+/** オーナーの指示として扱う文章。目印、役の名前、Claude の署名があるものや、引用だけのものは null */
 export function ownerWords(comment) {
 	const body = comment.body ?? "";
 	if (comment.user?.login !== OWNER || body.includes(MARK)) return null;
 	if (comment.performed_via_github_app?.slug === "claude") return null;
-	const text = body
-		.split(/\r?\n/)
-		.filter((line) => !/^\s*>/.test(line))
-		.join("\n")
-		.trim();
+	const text = withoutQuotes(body);
 	if (Object.values(ROLES).some((role) => text.startsWith(`[${role}]`))) {
 		return null;
 	}
@@ -50,34 +71,73 @@ export function ownerWords(comment) {
 	return text || null;
 }
 
-function gh(args, input) {
-	return JSON.parse(
-		execFileSync("gh", ["api", ...args], {
-			input,
-			encoding: "utf8",
-			maxBuffer: 64 * 1024 * 1024,
-		}),
-	);
+const inActions = () => process.env.GITHUB_ACTIONS === "true";
+
+/** 自動開発のPCにだけあるフォルダ。承認済みのコピー (approved)、ログインの場所、今の回の記録が入る */
+export function stateDir() {
+	const dir = process.env.AUTO_DEV_DIR;
+	if (!dir) throw new Error("AUTO_DEV_DIR がない。自動開発の環境で動かす");
+	return dir;
 }
 
-export const read = (path) => gh([`repos/${REPO}/${path}`]);
+const settings = () =>
+	JSON.parse(readFileSync(join(stateDir(), "login.json"), "utf8"));
+
+/** 専用アカウントのログインだけを使う環境。main の承認済みのコピーから動かしたときにだけ作れる */
+export function loginEnv() {
+	if (inActions()) return process.env;
+	const approved = realpathSync.native(join(stateDir(), "approved"));
+	if (realpathSync.native(HERE) !== approved) {
+		throw new Error(`承認済みのコピー (${approved}) のスクリプトを使う`);
+	}
+	const env = Object.entries(process.env).filter(
+		([key]) => !/^(GH|GITHUB|GIT)_/i.test(key),
+	);
+	return {
+		...Object.fromEntries(env),
+		GH_CONFIG_DIR: settings().ghConfigDir,
+		GH_PROMPT_DISABLED: "1",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_TERMINAL_PROMPT: "0",
+	};
+}
+
+export const ghText = (args, input) =>
+	execFileSync("gh", args, {
+		input,
+		env: loginEnv(),
+		encoding: "utf8",
+		maxBuffer: 64 * 1024 * 1024,
+		timeout: 30_000,
+	});
+const api = (args, input) =>
+	JSON.parse(ghText(["api", "--hostname", "github.com", ...args], input));
+
+export const read = (path) => api([`repos/${REPO}/${path}`]);
 export const readAll = (path) =>
-	gh(["--paginate", "--slurp", `repos/${REPO}/${path}`]).flat();
-export const write = (method, path, body) =>
-	gh(
+	api(["--paginate", "--slurp", `repos/${REPO}/${path}`]).flat();
+/** 読むためだけに使う。REST では分からない、最後に編集した人などを調べる */
+export const graphql = (query, variables) =>
+	api(["graphql", "--input", "-"], JSON.stringify({ query, variables })).data;
+
+/** 専用アカウントの名前。違うログインや、違うリポジトリなら止める。書き込む直前に毎回呼ぶ */
+export function machineAccount() {
+	const { account } = settings();
+	const { login } = api(["user"]);
+	if (account === OWNER || login !== account) {
+		throw new Error(`専用アカウントではなく ${login} でログインしている`);
+	}
+	const { full_name: name } = api([`repos/${REPO}`]);
+	if (name !== REPO) throw new Error(`書き込む先が違う: ${name}`);
+	return login;
+}
+
+export function write(method, path, body) {
+	if (!inActions()) machineAccount();
+	return api(
 		["-X", method, `repos/${REPO}/${path}`, "--input", "-"],
 		JSON.stringify(body),
 	);
-
-/** 専用アカウントの名前。オーナーのログインで書き込むと、指示と見分けられなくなるので止める */
-export function machineAccount() {
-	const { login } = gh(["user"]);
-	if (login === OWNER) {
-		throw new Error(
-			`${OWNER} のログインになっている。専用アカウントの設定 (GH_CONFIG_DIR) を確かめる`,
-		);
-	}
-	return login;
 }
 
 export const findLog = (issues) =>

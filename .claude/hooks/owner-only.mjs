@@ -1,12 +1,12 @@
 /**
- * オーナーだけが行う操作 (マージ、npm への公開、main やタグへの push、設定の変更) を見分ける。
+ * オーナーだけが行う操作 (マージ、npm への公開、main やタグへの push、設定の変更) を、うっかり実行しないように止める。
  *
- * 危ない書き方を数え上げるのではなく、GitHub や公開に触れるコマンドは、読み切れる単純な形だけを通す。
- * 変数、コマンド置換、ヒアドキュメントなどで中身が決まらないものは、判定できないものとして止める。
- * 別のファイルに書いたスクリプトの中身までは見ない (docs/AUTO_DEV.md の「残る危険」)。
+ * 権限の境界は GitHub 側の設定 (main の保護、専用アカウントの権限) で、これは間違いを減らすためのもの。
+ * GitHub や公開に触れるコマンドは、読み切れる単純な形だけを通す。gitの別名、package.json のスクリプト、
+ * 別のファイルに書いた処理の中身は見ない (docs/AUTO_DEV.md の「残る危険」)。見抜ける書き方を増やそうとしない。
  */
 
-/** これが1つもなければ、GitHub への書き込みにも公開にも触れない */
+/** これが1つもなければ、調べずに通す */
 const SENSITIVE =
 	/\bgh\b|\bpush\b|send-pack|\bremote\b|\b(un)?publish\b|\bdeprecate\b|dist-tag|release-it|\bstage\b|(api|uploads)\.github\.com|registry\.npmjs\.org|\b(GH|GITHUB|GIT)_(?!AUTHOR_|COMMITTER_)\w+|\bcredential\b|\bpull\/\d+\/(head|merge)\b/i;
 const UNREADABLE = "読み切れない書き方";
@@ -38,37 +38,9 @@ const GH_SAFE = {
 	auth: list("status"),
 	search: list("issues prs commits code repos"),
 };
-/** gh api で書き込んでよい先。ここにないものは、マージや設定の変更も含めて止める */
-const API_WRITES = [
-	/^POST issues$/,
-	/^PATCH issues\/\d+$/,
-	/^POST issues\/\d+\/(comments|labels)$/,
-	/^DELETE issues\/\d+\/labels\/[^/]+$/,
-	/^PATCH issues\/comments\/\d+$/,
-	/^POST pulls$/,
-	/^PATCH pulls\/\d+$/,
-];
-const API_FLAGS = {
-	"-X": "method",
-	"--method": "method",
-	"-f": "field",
-	"--raw-field": "field",
-	"-F": "field",
-	"--field": "field",
-	"--input": "field",
-	"-H": "header",
-	"--header": "header",
-	"-q": "value",
-	"--jq": "value",
-	"-t": "value",
-	"--template": "value",
-	"--cache": "value",
-	"--paginate": null,
-	"--slurp": null,
-	"-i": null,
-	"--include": null,
-	"--silent": null,
-};
+const GH_WRITES = /^(create|edit|comment|ready|close|reopen)$/;
+const BY_SCRIPT =
+	"GitHubへの直接の書き込み (自動開発では post.mjs だけを使ってください)";
 const NPM_OWNER_ONLY =
 	/^(publish|unpublish|deprecate|stage|dist-tags?|owner|access|token|login|adduser|release-it|gh|git|(ba|z|da)?sh|cmd|powershell|pwsh)$/i;
 
@@ -164,29 +136,7 @@ function split(source, shell) {
 	return commands;
 }
 
-/** 触れてはいけない語がなくても、何が動くか決まらないもの */
-function hidesProgram(command, shell) {
-	if (shell === "powershell") {
-		return /(^|[\s;|&({])[&.]\s*["']?[$(]|\biex\b|\binvoke-expression\b|\s-enc(odedcommand)?\s/i.test(
-			command,
-		);
-	}
-	// 文章の中の記号で止めないよう、引用とヒアドキュメントの中身は見ない
-	const bare = command
-		.replace(/<<-?\s*(['"])(\w+)\1[\s\S]*?\n\s*\2(?=\s|$)/g, "")
-		.replace(/'[^']*'/g, "''")
-		.replace(/"[^"]*"/g, (quoted) => quoted.replace(/[\s;|&(]/g, "_"));
-	return (
-		/(^|[;&|(\n]|\b(then|do|else|exec|sudo|env|time)\s)\s*(\w+=\S*\s+)*["']?[^\s=;|&()#'"]*\$[\w{'"]/.test(
-			bare,
-		) ||
-		/(^|[;&|(\s])eval\s/.test(bare) ||
-		/\|\s*(\S*\/)?(ba|z|da)?sh\b/.test(bare) ||
-		/\bgit\s+(-C\s+\S+\s+)?["']?\$/.test(bare)
-	);
-}
-
-function git(args) {
+function git(args, auto) {
 	let i = 0;
 	while (args[i]?.startsWith("-")) {
 		if (args[i] === "-C") i += 2;
@@ -206,9 +156,15 @@ function git(args) {
 	) {
 		return "ほかの人のPRの取り込み";
 	}
+	if (command === "config") {
+		return /^(--get(-all|-regexp)?|--list|-l|get|list)$/.test(rest[0] ?? "")
+			? null
+			: "gitの設定の変更";
+	}
 	if (command !== "push") {
 		return GIT_SAFE.has(command) ? null : `gitの${command}`;
 	}
+	if (auto) return BY_SCRIPT;
 	const known = /^(-u|--set-upstream|-n|--dry-run|--force-with-lease)$/;
 	const [remote, refspec, ...more] = rest.filter((arg) => !known.test(arg));
 	const target = (refspec ?? "")
@@ -228,46 +184,27 @@ function git(args) {
 }
 
 function ghApi(args) {
-	const unknown = "読み切れないgh api";
-	const methods = [];
-	const paths = [];
-	let sends = false;
-	for (let i = 0; i < args.length; i++) {
-		const inline = args[i].match(/^(--[\w-]+)=(.*)$/s);
-		const flag = inline?.[1] ?? args[i];
-		if (!flag.startsWith("-")) {
-			paths.push(flag);
-			continue;
-		}
-		if (!Object.hasOwn(API_FLAGS, flag)) return unknown;
-		const kind = API_FLAGS[flag];
-		if (kind === null) continue;
-		const value = inline?.[2] ?? args[++i] ?? "";
-		if (kind === "method") methods.push(value.toUpperCase());
-		if (kind === "field") sends = true;
-		if (kind === "header" && !/^accept:/i.test(value)) return unknown;
-	}
-	if (paths.length !== 1 || methods.length > 1) return unknown;
-	const method = methods[0] ?? (sends ? "POST" : "GET");
-	if (/graphql/.test(paths[0])) {
+	if (args.some((arg) => /graphql/.test(arg))) {
 		return "GraphQL (読むだけなら REST か gh pr view を使ってください)";
 	}
-	if (method === "GET") return null;
-	const path = paths[0].match(
-		/^\/?repos\/(?:\{owner\}\/\{repo\}|user6m\/home-pruner)\/(.+)$/,
-	)?.[1];
-	return API_WRITES.some((allowed) => allowed.test(`${method} ${path}`))
-		? null
-		: "GitHubのマージ、公開、設定などの書き込み";
+	const methods = args.filter((arg) => /^(-X|--method)/.test(arg));
+	const reads =
+		methods.length === 1 && args[args.indexOf(methods[0]) + 1] === "GET";
+	// -f や --input があると、既定で書き込みになる
+	const sends = args.some((arg) =>
+		/^(-[XfFH]|--(method|field|raw-field|input|header))/.test(arg),
+	);
+	return sends && !reads ? "gh api での書き込み" : null;
 }
 
-function gh(args) {
+function gh(args, auto) {
 	if (args.length === 0 || args[0] === "--version") return null;
 	const [group, action, ...rest] = args;
 	if (group === "api") return ghApi(args.slice(1));
 	if (!GH_SAFE[group]?.has(action)) return `gh ${group} ${action ?? ""}`.trim();
 	if (group === "auth" && rest.length > 0) return "ログイン情報の表示";
-	const writes = /^(create|edit|comment|ready|close|reopen)$/.test(action);
+	const writes = GH_WRITES.test(action);
+	if (writes && auto) return BY_SCRIPT;
 	// 既定のリポジトリ以外は、-R=... や -Ro/r のような書き方も含めて止める
 	const elsewhere = rest.some(
 		(arg, i) =>
@@ -280,7 +217,7 @@ function gh(args) {
 	return writes && elsewhere ? "ほかのリポジトリへの書き込み" : null;
 }
 
-function check({ words, dynamic }) {
+function check({ words, dynamic }, auto) {
 	const start = words.findIndex((word) => !/^\w+=/.test(word));
 	const settings = start === -1 ? words : words.slice(0, start);
 	if (settings.some((word) => SENSITIVE.test(word))) {
@@ -303,8 +240,8 @@ function check({ words, dynamic }) {
 	}
 	if (!SENSITIVE.test(words.join(" "))) return null;
 	if (dynamic.length > 0) return UNREADABLE;
-	if (program === "git") return git(args);
-	if (program === "gh") return gh(args);
+	if (program === "git") return git(args, auto);
+	if (program === "gh") return gh(args, auto);
 	if (program === "orca" && args[0] === "orchestration") return null;
 	if (/^(npm|pnpm|yarn|npx|bun|bunx|corepack)$/.test(program)) {
 		const owner = args.some(
@@ -316,16 +253,15 @@ function check({ words, dynamic }) {
 	return `${program}を通した、GitHubか公開に触れる操作`;
 }
 
-/** @returns 止めるべき操作ならその名前、問題なければ null */
-export function blockedCommand(command, shell = "bash") {
-	// g"h" や g\h のように分けた書き方も、つなげて調べる
-	const joined = command.replace(/["'`\\^]/g, "");
-	if (!SENSITIVE.test(joined) && !SENSITIVE.test(command)) {
-		return hidesProgram(command, shell) ? UNREADABLE : null;
-	}
+/**
+ * @param auto 自動開発の作業フォルダか。GitHub への書き込みを、固定のスクリプト経由だけにする
+ * @returns 止めるべき操作ならその名前、問題なければ null
+ */
+export function blockedCommand(command, shell = "bash", auto = false) {
+	if (!SENSITIVE.test(command)) return null;
 	try {
 		for (const part of split(command, shell)) {
-			const found = check(part);
+			const found = check(part, auto);
 			if (found) return found;
 		}
 		return null;
@@ -335,15 +271,11 @@ export function blockedCommand(command, shell = "bash") {
 	}
 }
 
-/** GitHub の MCP ツール。読むものと、PRやIssueへの書き込みだけを通す */
+/** GitHub の MCP ツールは、読むものだけを通す */
 export function blockedTool(tool) {
 	const [, server, name] = tool.match(/^mcp__(.+?)__(.+)$/) ?? [];
 	if (!name) return null;
 	if (/merge_pull_request|auto_merge/.test(name)) return "PRのマージ";
 	if (!/github/i.test(server)) return null;
-	return /^(get|list|search)_|_read$|^(create_pull_request|update_pull_request|issue_write|add_issue_comment|create_branch)$/.test(
-		name,
-	)
-		? null
-		: "GitHubの書き込み";
+	return /^(get|list|search)_|_read$/.test(name) ? null : "GitHubの書き込み";
 }

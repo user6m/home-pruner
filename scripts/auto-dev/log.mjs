@@ -1,101 +1,137 @@
 /**
  * 運用ログの Issue に、1回につき1コメントで記録する。
  *
- * log.mjs precheck                  定期実行の直前に呼ぶ。終了コード 1 なら、その回は動かさない
- * log.mjs start                     手動で動かしたときに呼ぶ。始めた記録がなければ書く
- * log.mjs end <本文のファイル> [retro]  同じコメントを、結果に書き換える。振り返りをした回は retro を付ける
+ * log.mjs start                                 始めた記録を残し、回のIDを示す。終了コード 2 は停止中、1 は失敗か実行中
+ * log.mjs end <回のID> <本文のファイル> [retro]   同じコメントを結果に書き換える。何度実行しても増えない
  */
-import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	rmdirSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 import {
 	findLog,
-	isOurs,
+	MARK,
 	machineAccount,
 	readAll,
 	run,
+	stateDir,
+	trusted,
 	write,
 } from "./github.mjs";
 import { format } from "./post.mjs";
 
 export const RUNNING = "<!-- auto-dev-run:running -->";
 export const DONE = "<!-- auto-dev-run:done -->";
+/** 次の回が始まるまでに終わらなかった回。見張りが知らせるまで、この目印で残す */
+export const INTERRUPTED = "<!-- auto-dev-run:interrupted -->";
 export const RETRO = "<!-- auto-dev-retro -->";
-const HOUR = 60 * 60 * 1000;
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
 /** 1回の上限は3時間。これを過ぎても終わりの記録がなければ、途中で止まったとみなす */
 const LIMIT = 4 * HOUR;
 
-export const isRunning = (comment) =>
-	isOurs(comment) && comment.body.includes(RUNNING);
-const age = (comment, now) => now - Date.parse(comment.created_at);
-
-/** 始めたのに終わっていない記録を、今も動いているものと、途中で止まったものに分ける */
-export function unfinished(comments, now) {
-	const running = comments.filter(isRunning);
-	return {
-		active: running.find((comment) => age(comment, now) < LIMIT) ?? null,
-		stopped: running.filter((comment) => age(comment, now) >= LIMIT),
-	};
-}
+const has = (comment, mark) =>
+	trusted(comment) &&
+	comment.body.includes(MARK) &&
+	comment.body.includes(mark);
+export const isUnfinished = (comment) =>
+	has(comment, RUNNING) || has(comment, INTERRUPTED);
 
 export function recentComments(log, now) {
 	const since = new Date(now - 14 * 24 * HOUR).toISOString();
 	return readAll(`issues/${log.number}/comments?since=${since}&per_page=100`);
 }
 
+const file = () => join(stateDir(), "run.json");
+/** このPCで最後に始めた回: id、startedAt、commentId、ended */
+export const currentRun = () =>
+	existsSync(file()) ? JSON.parse(readFileSync(file(), "utf8")) : null;
+const save = (state) => writeFileSync(file(), JSON.stringify(state));
+
+/** 手動と定期の開始が重なっても、片方だけを通す */
+function exclusively(work) {
+	const lock = join(stateDir(), "lock");
+	if (existsSync(lock) && Date.now() - statSync(lock).mtimeMs > 10 * MINUTE) {
+		rmdirSync(lock);
+	}
+	mkdirSync(lock);
+	try {
+		return work();
+	} finally {
+		rmdirSync(lock);
+	}
+}
+
 function start(log, now) {
-	const { active, stopped } = unfinished(recentComments(log, now), now);
-	if (active) return false;
-	for (const comment of stopped) {
-		write("PATCH", `issues/comments/${comment.id}`, {
+	const young = (time) => now - Date.parse(time) < LIMIT;
+	let state = currentRun();
+	const active = state && !state.ended && young(state.startedAt);
+	if (active && state.commentId) throw new Error("ほかの回が動いている");
+	if (!active) {
+		state = {
+			id: randomBytes(4).toString("hex"),
+			startedAt: new Date(now).toISOString(),
+		};
+	}
+	// 投稿の途中で落ちても、同じIDで探し直せるように、先に書く
+	save(state);
+	const mark = `<!-- auto-dev-run-id:${state.id} -->`;
+	const comments = recentComments(log, now);
+	let comment = comments.find((item) => has(item, mark));
+	if (!comment) {
+		for (const old of comments.filter((item) => has(item, RUNNING))) {
+			if (young(old.created_at)) throw new Error("ほかの回が動いている");
+			write("PATCH", `issues/comments/${old.id}`, {
+				body: old.body.replace(RUNNING, INTERRUPTED),
+			});
+		}
+		comment = write("POST", `issues/${log.number}/comments`, {
 			body: format(
 				"chair",
-				`${comment.created_at} に始めた回は、途中で止まりました。\n\n${DONE}`,
+				`自動開発を始めました (${state.startedAt})\n\n${RUNNING}\n${mark}`,
 			),
 		});
 	}
-	const startedAt = new Date(now).toISOString();
-	write("POST", `issues/${log.number}/comments`, {
-		body: format("chair", `自動開発を実行中です (${startedAt})\n\n${RUNNING}`),
+	save({ ...state, commentId: comment.id });
+	return state.id;
+}
+
+function end(id, textFile, retro) {
+	const state = currentRun();
+	if (!state?.commentId || state.id !== id) {
+		throw new Error(`今の回のIDではない: ${id}`);
+	}
+	const text = readFileSync(textFile, "utf8").trim();
+	const marks = [DONE, `<!-- auto-dev-run-id:${id} -->`];
+	if (retro === "retro") marks.push(RETRO);
+	const saved = write("PATCH", `issues/comments/${state.commentId}`, {
+		body: format("chair", `${text}\n\n${marks.join("\n")}`),
 	});
-	return true;
+	save({ ...state, ended: true });
+	return saved.html_url;
 }
 
-function end(log, now, file, retro) {
-	const { active } = unfinished(recentComments(log, now), now);
-	const marks = [DONE, ...(retro === "retro" ? [RETRO] : [])].join("\n");
-	const body = format(
-		"chair",
-		`${readFileSync(file, "utf8").trim()}\n\n${marks}`,
-	);
-	const saved = active
-		? write("PATCH", `issues/comments/${active.id}`, { body })
-		: write("POST", `issues/${log.number}/comments`, { body });
-	console.log(saved.html_url);
-}
-
-function main(action, file, retro) {
-	const now = Date.now();
-	const open = () => {
-		machineAccount();
-		return findLog(readAll("issues?state=open&per_page=100"));
-	};
-	if (action === "precheck") {
-		try {
-			const log = open();
-			// 運用ログを閉じている間は、オーナーが止めている
-			if (!log || !start(log, now)) process.exitCode = 1;
-		} catch (error) {
-			// ログイン切れなどは、動かして初めてオーナーに知らせられるので、止めない
-			console.error(error.message);
-		}
+export function main(action, ...args) {
+	if (action === "end" && args.length >= 2) {
+		return console.log(end(...args));
+	}
+	if (action !== "start") {
+		throw new Error("使い方は scripts/auto-dev/log.mjs の先頭のコメントにある");
+	}
+	machineAccount();
+	const log = findLog(readAll("issues?state=open&per_page=100"));
+	if (!log) {
+		console.error("運用ログのIssueが開いていない (停止中)");
+		process.exitCode = 2;
 		return;
 	}
-	const log = open();
-	if (!log) throw new Error("運用ログのIssueが開いていない (停止中)");
-	if (action === "start") {
-		console.log(start(log, now) ? "記録しました" : "記録済み");
-	} else if (action === "end" && file) end(log, now, file, retro);
-	else
-		throw new Error("使い方は scripts/auto-dev/log.mjs の先頭のコメントにある");
+	console.log(exclusively(() => start(log, Date.now())));
 }
 
 run(import.meta.url, main);

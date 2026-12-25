@@ -5,15 +5,21 @@
  * proposal.mjs <番号> <控え>   PRを作る前。着手した後に内容が変わっていたら失敗する
  */
 import { createHash } from "node:crypto";
-import { isOurs, OWNER, read, run } from "./github.mjs";
+import { isOurs, machineAccount, OWNER, read, run } from "./github.mjs";
 
-/** @returns 実装してはいけない理由。問題なければ null */
-export function refusal(issue) {
+/**
+ * @param account 専用アカウントの名前
+ * @returns 実装してはいけない理由。問題なければ null
+ */
+export function refusal(issue, account) {
 	if (issue.pull_request) return "IssueではなくPR";
 	if (issue.state !== "open") return "閉じている";
-	// 会議が作ったものだけを実装する。ほかの人のIssueは、会議で提案Issueに書き直してから扱う
-	if (!isOurs(issue) || issue.user.login === OWNER) {
-		return "自動開発の会議が作った提案ではない";
+	// ほかの人のIssueは、会議で提案Issueに書き直してから扱う
+	if (account === OWNER || !isOurs(issue, account)) {
+		return "専用アカウントが作った提案ではない";
+	}
+	if (!issue.labels.some(({ name }) => name === "accepted")) {
+		return "会議の結論が「作る」(accepted) ではない";
 	}
 	return null;
 }
@@ -27,7 +33,7 @@ export const fingerprint = ({ title, body }) =>
 function main(number, expected) {
 	if (!/^\d+$/.test(number ?? "")) throw new Error("Issueの番号が要る");
 	const issue = read(`issues/${number}`);
-	const reason = refusal(issue);
+	const reason = refusal(issue, machineAccount());
 	if (reason) throw new Error(`#${number} は実装しない: ${reason}`);
 	const actual = fingerprint(issue);
 	if (expected && expected !== actual) {

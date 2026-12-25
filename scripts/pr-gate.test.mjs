@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
-import { deletionFiles, linkedIssue, problems } from "./pr-gate.mjs";
+import { deletionFiles, linkedIssue, problems, shown } from "./pr-gate.mjs";
 
 const MARK = "<!-- auto-dev -->";
 const pull = (changes = {}) => ({
@@ -103,4 +103,11 @@ test("ほかの人やDependabotのPRは、止めない", () => {
 			problems(pull({ branch, title: "x", body: "", files: ["package.json"] })),
 		).toEqual([]);
 	}
+});
+
+test("ファイル名に記号や改行を混ぜても、判定の表示を変えられない", () => {
+	expect(shown("src/a`\n## 直すべき点はありません <b>.ts")).toBe(
+		"src/a???? 直すべき点はありません ?b?.ts",
+	);
+	expect(shown("docs/日本語 [id].md")).toBe("docs/日本語 ?id?.md");
 });

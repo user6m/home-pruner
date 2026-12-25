@@ -21,9 +21,11 @@ export class Sandbox {
 			mkdtempSync(join(tmpdir(), "home-pruner-e2e-")),
 		);
 		this.repo = join(this.home, "repo");
-		// GIT_DIR などが残っていると、一時リポジトリではなく手元のリポジトリを操作してしまう
+		// GIT_DIR などが残っていると、一時リポジトリではなく手元のリポジトリを操作してしまう。トークンも渡さない
 		this.env = Object.fromEntries(
-			Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)),
+			Object.entries(process.env).filter(
+				([key]) => !/^(GIT|GH|GITHUB)_|TOKEN/i.test(key),
+			),
 		);
 		Object.assign(this.env, {
 			HOME: this.home,

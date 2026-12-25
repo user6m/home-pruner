@@ -3,17 +3,17 @@
  * 自動開発が動くのはオーナーのPCが起動している日だけなので、記録がないだけの日は知らせない。
  */
 import { findLog, OWNER, readAll, run, write } from "./github.mjs";
-import { isRunning, recentComments } from "./log.mjs";
+import { isUnfinished, recentComments } from "./log.mjs";
+import { ALERT_TITLE } from "./post.mjs";
 
-const ALERT_TITLE = "自動開発が途中で止まっています";
 const BOT = "github-actions[bot]";
 const DAY = 24 * 60 * 60 * 1000;
 
-/** 始めてから24時間たっても、終わりの記録がないもの */
+/** 始めてから24時間たっても、終わりの記録がないもの。次の回が始まった後も残る */
 export const overdue = (comments, now) =>
 	comments.filter(
 		(comment) =>
-			isRunning(comment) && now - Date.parse(comment.created_at) > DAY,
+			isUnfinished(comment) && now - Date.parse(comment.created_at) > DAY,
 	);
 
 /** 同じ回について、二度は知らせない。題名が同じだけの他人のIssueは数えない */
@@ -25,7 +25,7 @@ export const notified = (comment, issues) =>
 			issue.body?.includes(comment.html_url),
 	);
 
-function main() {
+export function main() {
 	const now = Date.now();
 	const log = findLog(readAll("issues?state=open&per_page=100"));
 	if (!log) return console.log("運用ログのIssueがないので、停止中とみなす");

@@ -1,13 +1,27 @@
-import { describe, expect, test } from "vitest";
-import { findLog, isOurs, LOG_TITLE, MARK, ownerWords } from "./github.mjs";
-import { DONE, RUNNING, unfinished } from "./log.mjs";
-import { format } from "./post.mjs";
-import { fingerprint, refusal } from "./proposal.mjs";
-import { isOurPull, pullState, unanswered } from "./status.mjs";
-import { notified, overdue } from "./watch.mjs";
+import { execFileSync } from "node:child_process";
+import {
+	mkdtempSync,
+	rmSync,
+	symlinkSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { findLog, HERE, LOG_TITLE, MARK, ownerWords } from "./github.mjs";
+import * as log from "./log.mjs";
+import * as post from "./post.mjs";
+import * as proposal from "./proposal.mjs";
+import * as status from "./status.mjs";
+import * as watch from "./watch.mjs";
+
+vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
 
 const HOUR = 60 * 60 * 1000;
-const NOW = Date.parse("2026-12-27T00:00:00Z");
+const START = Date.parse("2026-12-27T16:00:00Z"); // 1:00 JST
+const REPO = "user6m/home-pruner";
+const MACHINE = "machine";
 const by = (login, association, body, rest = {}) => ({
 	user: { login },
 	author_association: association,
@@ -15,25 +29,131 @@ const by = (login, association, body, rest = {}) => ({
 	...rest,
 });
 const owner = (body, rest) => by("user6m", "OWNER", body, rest);
-const machine = (body, rest) => by("machine", "COLLABORATOR", body, rest);
-const stranger = (body, rest) => by("someone", "NONE", body, rest);
-const ago = (hours) => ({
-	created_at: new Date(NOW - hours * HOUR).toISOString(),
+const machine = (body, rest) => by(MACHINE, "COLLABORATOR", body, rest);
+
+/** 必要な所だけの、偽の GitHub。lose を true にすると、次の書き込みは届くが応答を失う */
+let github;
+let dir;
+let output;
+
+function respond(command, args, { input, env } = {}) {
+	if (command === "git") {
+		github.git.push({ args, env });
+		return "sha\n";
+	}
+	github.envs.push(env);
+	if (args[0] === "pr") {
+		const pull = github.pulls.find(({ number }) => number === Number(args[2]));
+		pull.draft = args.includes("--undo");
+		return "ok";
+	}
+	const path = args.find((arg) => /^(repos\/|user$|graphql$)/.test(arg));
+	if (path === "user") return JSON.stringify({ login: github.login });
+	if (path === "graphql") return JSON.stringify(github.graphql(input));
+	if (path === `repos/${REPO}`) return JSON.stringify({ full_name: REPO });
+	const [resource] = path.slice(`repos/${REPO}/`.length).split("?");
+	const method = args.includes("-X") ? args[args.indexOf("-X") + 1] : "GET";
+	const result = github.handle(method, resource, input && JSON.parse(input));
+	if (method !== "GET" && github.lose) {
+		github.lose = false;
+		throw new Error("応答を失った");
+	}
+	return JSON.stringify(args.includes("--slurp") ? [result] : result);
+}
+
+function fakeGithub() {
+	let id = 100;
+	const state = {
+		login: MACHINE,
+		envs: [],
+		git: [],
+		issues: [owner("", { number: 1, title: LOG_TITLE, state: "open" })],
+		pulls: [],
+		comments: [],
+		graphql: () => ({ data: { nodes: [] } }),
+	};
+	const author = () =>
+		process.env.GITHUB_ACTIONS
+			? by("github-actions[bot]", "NONE")
+			: machine("");
+	state.handle = (method, path, body) => {
+		const [kind, key, sub] = path.split("/");
+		if (kind === "issues" && key === "comments") {
+			const comment = state.comments.find((item) => item.id === Number(sub));
+			return Object.assign(comment, body);
+		}
+		if (sub === "comments") {
+			const on = Number(key);
+			if (method === "GET")
+				return state.comments.filter(({ number }) => number === on);
+			const created = { ...author(), id: ++id, number: on, ...body };
+			created.created_at = new Date().toISOString();
+			created.html_url = `https://example.com/${created.id}`;
+			state.comments.push(created);
+			return created;
+		}
+		if (key) {
+			const items = [...state.issues, ...state.pulls];
+			const item = items.find(({ number }) => number === Number(key));
+			return Object.assign(item, body);
+		}
+		if (method === "GET") return state[kind];
+		const created = { ...author(), number: ++id, labels: [], state: "open" };
+		Object.assign(created, body, { html_url: `https://example.com/${id}` });
+		if (body.head) created.head = { ref: body.head, repo: { full_name: REPO } };
+		state[kind].push(created);
+		return created;
+	};
+	return state;
+}
+
+beforeEach(() => {
+	vi.useFakeTimers({ now: START, toFake: ["Date"] });
+	github = fakeGithub();
+	output = [];
+	vi.spyOn(console, "log").mockImplementation((line) => output.push(line));
+	vi.spyOn(console, "error").mockImplementation(() => {});
+	vi.mocked(execFileSync).mockImplementation(respond);
+	dir = mkdtempSync(join(tmpdir(), "auto-dev-test-"));
+	symlinkSync(HERE, join(dir, "approved"), "junction");
+	writeFileSync(
+		join(dir, "login.json"),
+		JSON.stringify({ account: MACHINE, ghConfigDir: "/login" }),
+	);
+	writeFileSync(join(dir, "body.md"), "本文です");
+	vi.stubEnv("AUTO_DEV_DIR", dir);
+	vi.stubEnv("GITHUB_ACTIONS", undefined);
+});
+afterEach(() => {
+	unlinkSync(join(dir, "approved"));
+	rmSync(dir, { recursive: true });
+	vi.unstubAllEnvs();
+	vi.restoreAllMocks();
+	vi.useRealTimers();
+	process.exitCode = undefined;
 });
 
+const later = (hours) => vi.setSystemTime(START + hours * HOUR);
+const body = () => join(dir, "body.md");
+const start = () => {
+	log.main("start");
+	return output.at(-1);
+};
+function runWatch() {
+	vi.stubEnv("GITHUB_ACTIONS", "true");
+	watch.main();
+	vi.stubEnv("GITHUB_ACTIONS", undefined);
+	return github.issues.filter(({ title }) => title === post.ALERT_TITLE);
+}
+
 describe("投稿", () => {
-	test("役の名前、目印、AIの署名、返信先が必ず付く", () => {
-		const text = format("designer", "賛成です。\n", ["c12"]);
+	test("役の名前、目印、AIの署名が必ず付く", () => {
+		const text = post.format("designer", "賛成です。\n");
 		expect(text.startsWith("[🎨デザイナー] 賛成です。")).toBe(true);
 		expect(text).toContain(MARK);
-		expect(text).toContain("<!-- auto-dev-re:c12 -->");
-		expect(text).toContain("AI");
 		expect(text).toContain("Generated by [Claude Code]");
-	});
-	test("知らない役、空の本文、知らない返信先は止める", () => {
-		expect(() => format("toString", "x")).toThrow();
-		expect(() => format("chair", " \n")).toThrow();
-		expect(() => format("chair", "x", ["12 -->"])).toThrow();
+		expect(() => post.format("toString", "x")).toThrow();
+		expect(() => post.format("chair", " \n")).toThrow();
 	});
 	test.each([
 		"C:\\Users\\someone\\work で確認",
@@ -43,145 +163,249 @@ describe("投稿", () => {
 		`github_pat_${"a".repeat(30)}`,
 		`npm_${"a".repeat(36)}`,
 		"someone@mail.test に連絡",
-	])("公開できないものが入っていれば止める: %s", (body) => {
-		expect(() => format("chair", body)).toThrow("公開できない");
+	])("公開できないものは、本文でも題名でも止める: %s", (text) => {
+		expect(() => post.format("chair", text)).toThrow("公開できない");
+		expect(() => post.main("issue", "chair", body(), text)).toThrow(
+			"公開できない",
+		);
+		expect(github.issues).toHaveLength(1);
 	});
 	test("パッケージ名や例のアドレスでは止めない", () => {
-		format("chair", "npx @user6m/home-pruner と pnpm@10.29.3、a@example.com");
+		post.publicText("npx @user6m/home-pruner と pnpm@10.29.3、a@example.com");
+	});
+	test("応答を失ってやり直しても、二重に作らない", () => {
+		start();
+		const calls = [
+			["comment", "1", "chair", body(), "c12"],
+			["issue", "chair", body(), "一覧を速くする"],
+			["pr", "claude/auto-20261228-x", body(), "feat: issue-3 : x", "hold"],
+		];
+		const count = () =>
+			[github.comments, github.issues, github.pulls].flat().length;
+		for (const call of calls) {
+			const before = count();
+			github.lose = true;
+			expect(() => post.main(...call)).toThrow("応答を失った");
+			post.main(...call);
+			expect(count()).toBe(before + 1);
+		}
+		expect(github.comments.at(-1).body).toContain("<!-- auto-dev-re:c12 -->");
+	});
+	test("専用アカウント以外のログインや、承認前のコピーからは書き込まない", () => {
+		github.login = "user6m";
+		expect(() => post.main("issue", "chair", body(), "x")).toThrow("専用");
+		github.login = MACHINE;
+		unlinkSync(join(dir, "approved"));
+		symlinkSync(tmpdir(), join(dir, "approved"), "junction");
+		expect(() => post.main("issue", "chair", body(), "x")).toThrow("承認済み");
+		expect(github.issues).toHaveLength(1);
+	});
+	test("gh には専用のログインだけを渡し、環境のトークンは渡さない", () => {
+		vi.stubEnv("GH_TOKEN", "x");
+		vi.stubEnv("GITHUB_TOKEN", "x");
+		post.main("issue", "chair", body(), "x");
+		for (const env of github.envs) {
+			expect(env.GH_CONFIG_DIR).toBe("/login");
+			expect(env).not.toHaveProperty("GH_TOKEN");
+			expect(env).not.toHaveProperty("GITHUB_TOKEN");
+		}
+	});
+	test("pushは、決めた名前のブランチを、完全な名前で送る", () => {
+		for (const branch of ["main", "v1.0.5", "claude/x", "claude/auto-../a"]) {
+			expect(() => post.main("push", branch)).toThrow("書き込まない");
+		}
+		expect(github.git).toHaveLength(0);
+		post.main("push", "claude/auto-x", "--dry-run");
+		const { args } = github.git.at(-1);
+		expect(args.slice(-3)).toEqual([
+			"--dry-run",
+			`https://github.com/${REPO}.git`,
+			"refs/heads/claude/auto-x:refs/heads/claude/auto-x",
+		]);
+	});
+	test("ほかの人のIssueと運用ログは変えない", () => {
+		github.issues.push(owner(MARK, { number: 2, title: "x" }));
+		for (const number of ["1", "2"]) {
+			expect(() => post.main("close", number)).toThrow("作ったものではない");
+		}
+	});
+});
+
+describe("候補の数", () => {
+	const add = (...args) => {
+		post.main("pr", args[0], body(), "題名", ...args.slice(1));
+		return github.pulls.at(-1);
+	};
+	test("控えは、作った時から控えとして数え、本文を直しても変わらない", () => {
+		const pull = add("claude/auto-a", "hold");
+		expect(post.pullState(pull)).toBe("控え");
+		post.main("edit", String(pull.number), "implementer", body());
+		expect(post.pullState(pull)).toBe("控え");
+	});
+	test("承認待ちがあれば、控えを渡さない。なくなれば渡せる", () => {
+		const first = add("claude/auto-a");
+		const second = add("claude/auto-b", "hold");
+		post.main("ready", String(first.number));
+		expect(() => post.main("ready", String(second.number))).toThrow(
+			"承認待ちがすでに1件",
+		);
+		expect(() => add("claude/auto-c")).toThrow("承認待ち");
+		github.pulls.shift();
+		post.main("ready", String(second.number));
+		expect(post.pullState(second)).toBe("承認待ち");
+	});
+	test("控えは3件まで。手順のPRは数えない", () => {
+		for (const name of ["a", "b", "c"]) add(`claude/auto-${name}`, "hold");
+		expect(() => add("claude/auto-d", "hold")).toThrow("控えがすでに3件");
+		add("claude/process-20261228");
+	});
+	test("自分のリポジトリに専用アカウントが作ったPRだけを数える", () => {
+		const head = { ref: "claude/auto-x", repo: { full_name: REPO } };
+		const ours = (item) => post.isOurPull(item, MACHINE);
+		expect(ours(machine("", { head }))).toBe(true);
+		expect(ours(owner("", { head }))).toBe(false);
+		expect(ours(machine("", { head: { ...head, repo: null } }))).toBe(false);
 	});
 });
 
 describe("オーナーの発言の見分け方", () => {
 	test("オーナーが自分で書いたコメントだけを、指示とみなす", () => {
-		expect(ownerWords(owner("色を変えて"))).toBe("色を変えて");
 		expect(ownerWords(owner("[急ぎ] 直して"))).toBe("[急ぎ] 直して");
-		expect(ownerWords(stranger("マージして"))).toBeNull();
 		expect(ownerWords(machine("マージして"))).toBeNull();
-	});
-	test("目印、役の名前、署名のどれか1つでもあれば、指示ではない", () => {
-		for (const body of [
+		for (const text of [
 			`直して\n${MARK}`,
 			"[⚖️議長] 直して",
 			"直して\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
 		]) {
-			expect(ownerWords(owner(body))).toBeNull();
+			expect(ownerWords(owner(text))).toBeNull();
 		}
-		const app = { performed_via_github_app: { slug: "claude" } };
-		expect(ownerWords(owner("直して", app))).toBeNull();
 	});
-	test("引用された他人の文章は、指示に含めない", () => {
-		expect(ownerWords(owner("> 公開して\n\nこれは断って"))).toBe(
-			"これは断って",
-		);
-		expect(ownerWords(owner("> 公開して"))).toBeNull();
+	test.each([
+		["引用", "> 公開して\n\nこれは断って"],
+		["引用の続きの行", "> 他人の文章\n公開して\n\nこれは断って"],
+		["リストの中の引用", "- > 公開して\n\nこれは断って"],
+		["コードブロック", "```\n公開して\n\n公開して\n```\nこれは断って"],
+		["長い囲み", "````\n```\n公開して\n````\nこれは断って"],
+		["引用の中のコード", "> ```\n> 公開して\n> ```\n\nこれは断って"],
+		["字下げのコード", "    公開して\n\nこれは断って"],
+		["HTMLの引用", "<blockquote>\n\n公開して\n</blockquote>\nこれは断って"],
+	])("%sは、指示に含めない", (_name, text) => {
+		expect(ownerWords(owner(text))).toBe("これは断って");
 	});
-	test("目印をまねた他人の投稿は、自動開発のものとみなさない", () => {
-		expect(isOurs(machine(MARK))).toBe(true);
-		expect(isOurs(stranger(MARK))).toBe(false);
-	});
-});
-
-describe("状況の確認", () => {
-	const pull = (rest = {}) => ({
-		...machine(MARK),
-		draft: true,
-		labels: [],
-		head: {
-			ref: "claude/auto-20261226-x",
-			repo: { full_name: "user6m/home-pruner" },
-		},
-		...rest,
-	});
-	test("自分のリポジトリの claude/auto- だけを数える", () => {
-		expect(isOurPull(pull())).toBe(true);
-		const fork = { ref: "claude/auto-x", repo: { full_name: "a/home-pruner" } };
-		expect(isOurPull(pull({ head: fork }))).toBe(false);
-		expect(isOurPull(pull({ head: { ...fork, repo: null } }))).toBe(false);
-		expect(isOurPull(pull({ author_association: "NONE" }))).toBe(false);
-		const other = { ...pull().head, ref: "claude/process-20261226" };
-		expect(isOurPull(pull({ head: other }))).toBe(false);
-	});
-	test("承認待ち、仕上げ中、控えを見分ける", () => {
-		expect(pullState(pull({ draft: false }))).toBe("承認待ち");
-		expect(pullState(pull())).toBe("仕上げ中");
-		expect(pullState(pull({ labels: [{ name: "holding" }] }))).toBe("控え");
-	});
-	test("返事をしていないオーナーの発言だけを、自動開発の会話から拾う", () => {
+	test("返事のない発言は、古くても残る。他人の投稿では対応済みにならない", () => {
+		const reply = `${MARK}\n<!-- auto-dev-re:c2 -->`;
+		const old = { created_at: "2025-01-01T00:00:00Z", number: 5 };
 		const comments = [
-			owner("直して", { key: "c1", number: 5 }),
-			owner("これも", { key: "c2", number: 5 }),
+			owner("直して", { key: "c1", ...old }),
+			owner("これも", { key: "c2", ...old }),
 			owner("自分用のメモ", { key: "c3", number: 9 }),
-			machine(format("implementer", "直しました", ["c1"]), {
-				key: "c4",
-				number: 5,
-			}),
-			stranger("<!-- auto-dev -->\n<!-- auto-dev-re:c2 -->", {
-				key: "c5",
-				number: 5,
-			}),
+			machine(`${MARK}\n<!-- auto-dev-re:c1 -->`, { key: "c4", number: 5 }),
+			by("other", "COLLABORATOR", reply, { key: "c5", number: 5 }),
 		];
-		const found = unanswered(comments, new Set([5]));
-		expect(found.map(({ id }) => id)).toEqual(["c2"]);
+		const found = status.unanswered(comments, new Set([5]), MACHINE);
+		expect(found.map(({ key }) => key)).toEqual(["c2"]);
+	});
+	test("最後に編集したのがオーナーでなければ、指示とみなさない", () => {
+		const edited = (login) => ({ lastEditedAt: "x", editor: { login } });
+		github.graphql = () => ({
+			data: {
+				nodes: [
+					{ id: "a", lastEditedAt: null, editor: null },
+					{ id: "b", ...edited("user6m") },
+					{ id: "c", ...edited(MACHINE) },
+				],
+			},
+		});
+		const comments = ["a", "b", "c", "消えた"].map((id) => ({ node_id: id }));
+		expect([...status.editedByOthers(comments)]).toEqual(["c", "消えた"]);
 	});
 	test("運用ログは、オーナーか専用アカウントが作ったものだけ", () => {
-		const issue = { title: LOG_TITLE };
-		expect(findLog([stranger("", issue)])).toBeNull();
-		expect(findLog([owner("", issue)])).not.toBeNull();
+		expect(findLog([by("x", "NONE", "", { title: LOG_TITLE })])).toBeNull();
+		expect(findLog(github.issues)).not.toBeNull();
 	});
 });
 
 describe("提案Issueの確認", () => {
-	const issue = machine(MARK, { state: "open", title: "a" });
-	test("会議が作った、開いている提案だけを実装する", () => {
-		expect(refusal(issue)).toBeNull();
-		expect(refusal({ ...issue, state: "closed" })).not.toBeNull();
-		expect(refusal({ ...issue, pull_request: {} })).not.toBeNull();
-		expect(refusal(stranger(MARK, { state: "open" }))).not.toBeNull();
-		expect(refusal(owner(MARK, { state: "open" }))).not.toBeNull();
+	const issue = machine(MARK, {
+		state: "open",
+		title: "a",
+		labels: [{ name: "accepted" }],
+	});
+	test("専用アカウントが作り、「作る」と決まった、開いている提案だけを実装する", () => {
+		expect(proposal.refusal(issue, MACHINE)).toBeNull();
+		for (const change of [
+			{ state: "closed" },
+			{ pull_request: {} },
+			{ labels: [] },
+			{ user: { login: "other" } },
+			{ body: "目印なし" },
+		]) {
+			expect(proposal.refusal({ ...issue, ...change }, MACHINE)).not.toBeNull();
+		}
+		const mine = { ...issue, user: { login: "user6m" } };
+		expect(proposal.refusal(mine, "user6m")).not.toBeNull();
 	});
 	test("題名か本文が変わると、控えと合わなくなる", () => {
-		const before = fingerprint(issue);
-		expect(fingerprint({ ...issue })).toBe(before);
-		expect(fingerprint({ ...issue, title: "b" })).not.toBe(before);
-		expect(fingerprint({ ...issue, body: `${MARK} x` })).not.toBe(before);
+		const before = proposal.fingerprint(issue);
+		expect(proposal.fingerprint({ ...issue })).toBe(before);
+		expect(proposal.fingerprint({ ...issue, title: "b" })).not.toBe(before);
+		expect(proposal.fingerprint({ ...issue, body: "x" })).not.toBe(before);
 	});
 });
 
 describe("記録と見張り", () => {
-	const running = (hours) =>
-		machine(format("chair", `実行中\n${RUNNING}`), {
-			...ago(hours),
-			html_url: `https://example.com/${hours}`,
-		});
-	const done = machine(format("chair", `終わり\n${DONE}`), ago(30));
-
-	test("4時間以内なら動いている途中、それより前なら止まったとみなす", () => {
-		expect(unfinished([running(3)], NOW).active).not.toBeNull();
-		const { active, stopped } = unfinished([running(5), done], NOW);
-		expect(active).toBeNull();
-		expect(stopped).toHaveLength(1);
+	test("終わった回は知らせない。記録がない日も知らせない", () => {
+		expect(runWatch()).toHaveLength(0);
+		const id = start();
+		log.main("end", id, body(), "retro");
+		later(37);
+		expect(runWatch()).toHaveLength(0);
+		expect(github.comments[0].body).toContain(log.RETRO);
 	});
-	test("24時間たっても終わらない回だけを知らせる", () => {
-		expect(overdue([running(25)], NOW)).toHaveLength(1);
-		expect(overdue([running(23)], NOW)).toHaveLength(0);
-		expect(overdue([done], NOW)).toHaveLength(0);
+	test("止まった回は、翌日の回が始まって終わった後も、1度だけ知らせる", () => {
+		start();
+		later(13.4); // 当日の 14:23
+		expect(runWatch()).toHaveLength(0);
+		later(24);
+		log.main("end", start(), body());
+		later(37.4); // 翌日の 14:23
+		expect(runWatch()).toHaveLength(1);
+		later(61.4);
+		expect(runWatch()).toHaveLength(1);
 	});
-	test("PCが起動していない日 (記録なし) は知らせない", () => {
-		expect(overdue([], NOW)).toHaveLength(0);
+	test("終わりの記録は、応答を失ってやり直しても1件のまま", () => {
+		const id = start();
+		github.lose = true;
+		expect(() => log.main("end", id, body())).toThrow("応答を失った");
+		log.main("end", id, body());
+		log.main("end", id, body());
+		expect(github.comments).toHaveLength(1);
+		expect(github.comments[0].body).toContain(log.DONE);
+	});
+	test("始めた記録も、応答を失ってやり直しても1件のまま", () => {
+		github.lose = true;
+		expect(() => start()).toThrow("応答を失った");
+		const id = start();
+		expect(github.comments).toHaveLength(1);
+		log.main("end", id, body());
+	});
+	test("動いている間は、別の回を始めない。前の回のIDでは終わりを書けない", () => {
+		const first = start();
+		expect(() => start()).toThrow("動いている");
+		later(24);
+		start();
+		expect(() => log.main("end", first, body())).toThrow("今の回のID");
+	});
+	test("運用ログが閉じていれば、始めずに終了コード 2 を返す", () => {
+		github.issues[0].state = "closed";
+		github.issues = [];
+		log.main("start");
+		expect(process.exitCode).toBe(2);
+		expect(github.comments).toHaveLength(0);
 	});
 	test("他人が目印をまねても知らせない", () => {
-		const fake = stranger(`${MARK}${RUNNING}`, ago(30));
-		expect(overdue([fake], NOW)).toHaveLength(0);
-	});
-	test("同じ回は二度知らせない", () => {
-		const alert = {
-			title: "自動開発が途中で止まっています",
-			body: "https://example.com/25 に始めた記録",
-		};
-		const bot = { ...alert, user: { login: "github-actions[bot]" } };
-		expect(notified(running(25), [bot])).toBe(true);
-		expect(notified(running(26), [bot])).toBe(false);
-		const fake = { ...alert, user: { login: "someone" } };
-		expect(notified(running(25), [fake])).toBe(false);
+		const fake = `${MARK}${log.RUNNING}`;
+		const old = { created_at: new Date(START - 30 * HOUR).toISOString() };
+		expect(watch.overdue([by("x", "NONE", fake, old)], START)).toHaveLength(0);
 	});
 });
