@@ -93,7 +93,7 @@ async function press({ repo, env }, keys) {
 	const child = spawn(process.execPath, ["--import", FAKE_TERMINAL, DIST], {
 		cwd: repo,
 		env,
-		timeout: 15_000,
+		timeout: 10_000,
 	});
 	let output = "";
 	let errors = "";

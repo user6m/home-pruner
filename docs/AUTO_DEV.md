@@ -17,6 +17,7 @@ Claudeが従う手順は [auto-dev スキル](../.claude/skills/auto-dev/SKILL.m
 | リリースPRのマージ後 | オーナー | GitHub Actionsの `Release` で公開を承認する（[手順](release.md)） |
 | 月曜 9:23 ごろ | GitHub Actions | その週の記録がなければ、Issueで知らせる |
 
+マージには「Squash and merge」を使う（`main` には署名済みのコミットが要り、GitHubがまとめたコミットは署名済みになる）。
 承認待ちのPRは1件まで。返事がない間、Claudeは新しいPRを作らない。
 進めてよいIssueがない週は、Claudeが改善を1件だけIssueで提案する。
 

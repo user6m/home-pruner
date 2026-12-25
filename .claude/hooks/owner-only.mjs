@@ -70,11 +70,10 @@ function check(program, args) {
 }
 
 function registry(args) {
+	// --dry-run も false を付ければ公開されるので、例外にしない (中身の確認は npm pack --dry-run でできる)。
 	// オプションの値と区別できないので、どの位置にあっても止める。-m "publish" のような文は別の単語にならない
 	const found = args.find((arg) => REGISTRY_WRITES.has(arg));
-	return found && !args.includes("--dry-run")
-		? `npm レジストリの操作 (${found})`
-		: null;
+	return found ? `npm レジストリの操作 (${found})` : null;
 }
 
 function git(args) {
