@@ -1,6 +1,6 @@
 {
 	"files": {
-		"includes": ["**", "!!**/dist"]
+		"includes": ["**", "!!**/dist", "!!**/.auto-dev"]
 	},
 	"linter": {
 		"rules": {

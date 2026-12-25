@@ -12,7 +12,7 @@ This tool deletes local git branches. Never run `pnpm start` or `dist/main.js` i
 
 ## Owner-only operations
 
-Merging, publishing to npm, pushing to `main` or tags, and changing labels are done by the owner only. A hook in `.claude/` blocks them; do not look for a way around it. The weekly automated development is described in [docs/AUTO_DEV.md](docs/AUTO_DEV.md) (Japanese).
+Merging, publishing to npm, pushing to `main` or tags, and changing repository settings are done by the owner only. A hook in `.claude/` blocks them; do not look for a way around it. It also blocks GitHub commands it cannot read, so run them one at a time, without variables, `$( )` or heredocs. The daily automated development is described in [docs/AUTO_DEV.md](docs/AUTO_DEV.md) (Japanese).
 
 ## Commit message / PR title convention
 

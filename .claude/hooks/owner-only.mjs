@@ -1,266 +1,349 @@
-// オーナーだけが行う操作 (マージ、npm への公開、main やタグへの push、着手の許可など) かどうかを判定する。
-// 意図的に隠した操作までは見つけられない (docs/AUTO_DEV.md の「残るリスク」)。
-import { name, parse, SHELLS } from "./shell-parser.mjs";
+/**
+ * オーナーだけが行う操作 (マージ、npm への公開、main やタグへの push、設定の変更) を見分ける。
+ *
+ * 危ない書き方を数え上げるのではなく、GitHub や公開に触れるコマンドは、読み切れる単純な形だけを通す。
+ * 変数、コマンド置換、ヒアドキュメントなどで中身が決まらないものは、判定できないものとして止める。
+ * 別のファイルに書いたスクリプトの中身までは見ない (docs/AUTO_DEV.md の「残る危険」)。
+ */
 
-/** 引数を実行しないコマンド。引数に git などの語が出てきても、操作とはみなさない */
-const INERT = new Set(
-	"echo printf cat ls cd grep rg sed awk head tail wc sort diff mkdir touch rm cp mv test [ which type".split(
-		" ",
-	),
-);
-const REGISTRY_WRITES = new Set(
-	"publish unpublish deprecate dist-tag dist-tags token login adduser owner access stage trust".split(
-		" ",
-	),
-);
+/** これが1つもなければ、GitHub への書き込みにも公開にも触れない */
+const SENSITIVE =
+	/\bgh\b|\bpush\b|send-pack|\bremote\b|\b(un)?publish\b|\bdeprecate\b|dist-tag|release-it|\bstage\b|(api|uploads)\.github\.com|registry\.npmjs\.org|\b(GH|GITHUB|GIT)_(?!AUTHOR_|COMMITTER_)\w+|\bcredential\b|\bpull\/\d+\/(head|merge)\b/i;
+const UNREADABLE = "読み切れない書き方";
 
-/** 止めるべき操作ならその名前、問題なければ null */
-export function blockedOperation(command) {
-	for (const words of parse(command)) {
-		const first = words.find((word) => !/^\w+=/.test(word));
-		if (!first || INERT.has(name(first))) continue;
-		// env や npx などを挟む書き方は多いので、先頭に限らず並びの中から探す
-		for (const [i, word] of words.entries()) {
-			const found = check(name(word), words.slice(i + 1));
-			if (found) return found;
+const list = (text) => new Set(text.split(" "));
+
+/** 引数を実行しないもの */
+const INERT = list(
+	"echo printf cat ls cd pwd grep rg head tail wc sort uniq cut tr diff jq mkdir cp mv rm touch test true false date basename dirname which type sleep write-output write-host get-content select-string select-object get-childitem test-path set-location get-command out-string",
+);
+/** 引数や手前の出力を、別のコマンドとして実行するもの */
+const LAUNCHERS = list(
+	"bash sh zsh dash cmd powershell pwsh xargs eval exec source . sudo env iex invoke-expression python python3 perl ruby",
+);
+const GIT_SAFE = list(
+	"add blame branch cat-file checkout cherry-pick commit describe diff fetch for-each-ref grep log ls-files ls-remote ls-tree merge merge-base mv pull reflog reset restore rev-list rev-parse revert rm show stash status switch worktree",
+);
+const GH_SAFE = {
+	pr: list(
+		"list view checks diff status create edit comment ready close reopen",
+	),
+	issue: list("list view status create edit comment close reopen"),
+	run: list("list view watch"),
+	workflow: list("list view"),
+	release: list("list view"),
+	label: list("list"),
+	repo: list("view list"),
+	ruleset: list("list view check"),
+	auth: list("status"),
+	search: list("issues prs commits code repos"),
+};
+/** gh api で書き込んでよい先。ここにないものは、マージや設定の変更も含めて止める */
+const API_WRITES = [
+	/^POST issues$/,
+	/^PATCH issues\/\d+$/,
+	/^POST issues\/\d+\/(comments|labels)$/,
+	/^DELETE issues\/\d+\/labels\/[^/]+$/,
+	/^PATCH issues\/comments\/\d+$/,
+	/^POST pulls$/,
+	/^PATCH pulls\/\d+$/,
+];
+const API_FLAGS = {
+	"-X": "method",
+	"--method": "method",
+	"-f": "field",
+	"--raw-field": "field",
+	"-F": "field",
+	"--field": "field",
+	"--input": "field",
+	"-H": "header",
+	"--header": "header",
+	"-q": "value",
+	"--jq": "value",
+	"-t": "value",
+	"--template": "value",
+	"--cache": "value",
+	"--paginate": null,
+	"--slurp": null,
+	"-i": null,
+	"--include": null,
+	"--silent": null,
+};
+const NPM_OWNER_ONLY =
+	/^(publish|unpublish|deprecate|stage|dist-tags?|owner|access|token|login|adduser|release-it|gh|git|(ba|z|da)?sh|cmd|powershell|pwsh)$/i;
+
+class Unreadable extends Error {}
+
+/**
+ * 単純なコマンドの並びに分ける。dynamic は、変数を含む単語の位置。
+ * ここで読めない構文は、すべて Unreadable にする。
+ */
+function split(source, shell) {
+	const text = shell === "bash" ? source.replace(/\\\r?\n/g, " ") : source;
+	const commands = [];
+	let current = { words: [], dynamic: [] };
+	let word = null;
+	let variable = false;
+	let redirect = false;
+	const endWord = () => {
+		if (word === null) return;
+		if (redirect) redirect = false;
+		else {
+			if (variable) current.dynamic.push(current.words.length);
+			current.words.push(word);
 		}
+		word = null;
+		variable = false;
+	};
+	const endCommand = () => {
+		endWord();
+		if (redirect) throw new Unreadable();
+		if (current.words.length > 0) commands.push(current);
+		current = { words: [], dynamic: [] };
+	};
+	const add = (part) => {
+		word = (word ?? "") + part;
+	};
+	for (let i = 0; i < text.length; i++) {
+		const rest = text.slice(i);
+		const char = text[i];
+		let match;
+		if (char === "'" || char === '"') {
+			const end = text.indexOf(char, i + 1);
+			if (end === -1) throw new Unreadable();
+			const inner = text.slice(i + 1, end);
+			if (char === '"') {
+				if (/`|\$\(/.test(inner)) throw new Unreadable();
+				if (shell === "bash" && inner.includes("\\")) throw new Unreadable();
+				if (inner.includes("$")) variable = true;
+			}
+			add(inner);
+			i = end;
+			continue;
+		}
+		if (word === null || /^[>&|]/.test(rest)) {
+			match = rest.match(/^\d?>&\d/);
+			if (match) {
+				endWord();
+				i += match[0].length - 1;
+				continue;
+			}
+			match = rest.match(/^(\d?>>?|<)(?![<>(&])/);
+			if (match) {
+				endWord();
+				redirect = true;
+				i += match[0].length - 1;
+				continue;
+			}
+		}
+		if (/^(&&|\|\|)/.test(rest)) {
+			endCommand();
+			i++;
+		} else if (/[;|\n]/.test(char)) endCommand();
+		else if (/\s/.test(char)) endWord();
+		else if (char === "#" && word === null) {
+			const end = rest.indexOf("\n");
+			i = end === -1 ? text.length : i + end - 1;
+		} else if (char === "$" && !/^\$[('"]/.test(rest)) {
+			variable = true;
+			add(char);
+		} else if (/^\{\w+\}/.test(rest)) {
+			// gh api の {owner} と {repo}
+			const [name] = rest.match(/^\{\w+\}/);
+			add(name);
+			i += name.length - 1;
+		} else if (
+			/[`$&<>(){}]/.test(char) ||
+			(char === "\\" && shell === "bash") ||
+			(shell === "powershell" && /[‘’“”–—―@]/.test(char))
+		) {
+			throw new Unreadable();
+		} else add(char);
 	}
-	return null;
+	endCommand();
+	return commands;
 }
 
-/** PowerShell は文法が違い、同じ読み方では見落とす。関係する語があれば、読み取りでも Bash に回してもらう */
-export function blockedPowerShell(command) {
-	return /\bgh\b|\bgit\b[^\n]*\bpush\b|\bpublish\b|\brelease-it\b|api\.github\.com|registry\.npmjs/i.test(
-		command.replaceAll("`", ""),
-	)
-		? "PowerShell での GitHub・push・公開の操作 (Bash ツールなら、許可された操作は実行できます)"
-		: null;
-}
-
-/** GitHub の MCP サーバーのツール */
-export function blockedTool(tool, input) {
-	if (/merge_pull_request|auto_merge/.test(tool)) return "PRのマージ";
-	if (/run_workflow|actions_run_trigger|rerun_/.test(tool)) {
-		return "ワークフローの実行";
+/** 触れてはいけない語がなくても、何が動くか決まらないもの */
+function hidesProgram(command, shell) {
+	if (shell === "powershell") {
+		return /(^|[\s;|&({])[&.]\s*["']?[$(]|\biex\b|\binvoke-expression\b|\s-enc(odedcommand)?\s/i.test(
+			command,
+		);
 	}
-	if (/push_files|create_or_update_file|delete_file/.test(tool)) {
-		return !input?.branch || isMain(input.branch) ? "mainの書き換え" : null;
-	}
-	if (/issue_write|create_issue|update_issue/.test(tool) && input?.labels) {
-		return "ラベルの変更";
-	}
-	return null;
-}
-
-function check(program, args) {
-	if (program === "eval") return blockedOperation(args.join(" "));
-	if (SHELLS.has(program)) {
-		const flag = args.findIndex((arg) => /^-\w*c$/.test(arg));
-		return flag === -1 ? null : blockedOperation(args[flag + 1] ?? "");
-	}
-	if (/^(powershell|pwsh)$/i.test(program)) {
-		return blockedPowerShell(args.join(" "));
-	}
-	if (program === "git") return git(args);
-	if (program === "gh") return gh(args);
-	if (program === "curl") return curl(args);
-	if (program === "release-it") return "リリース";
-	if (["npm", "pnpm", "yarn", "bun"].includes(program)) return registry(args);
-	return null;
-}
-
-function registry(args) {
-	// --dry-run も false を付ければ公開されるので、例外にしない (中身の確認は npm pack --dry-run でできる)。
-	// オプションの値と区別できないので、どの位置にあっても止める。-m "publish" のような文は別の単語にならない
-	const found = args.find((arg) => REGISTRY_WRITES.has(arg));
-	return found ? `npm レジストリの操作 (${found})` : null;
+	// 文章の中の記号で止めないよう、引用とヒアドキュメントの中身は見ない
+	const bare = command
+		.replace(/<<-?\s*(['"])(\w+)\1[\s\S]*?\n\s*\2(?=\s|$)/g, "")
+		.replace(/'[^']*'/g, "''")
+		.replace(/"[^"]*"/g, (quoted) => quoted.replace(/[\s;|&(]/g, "_"));
+	return (
+		/(^|[;&|(\n]|\b(then|do|else|exec|sudo|env|time)\s)\s*(\w+=\S*\s+)*["']?[^\s=;|&()#'"]*\$[\w{'"]/.test(
+			bare,
+		) ||
+		/(^|[;&|(\s])eval\s/.test(bare) ||
+		/\|\s*(\S*\/)?(ba|z|da)?sh\b/.test(bare) ||
+		/\bgit\s+(-C\s+\S+\s+)?["']?\$/.test(bare)
+	);
 }
 
 function git(args) {
-	const start = args.findIndex(
-		(arg, i) => !arg.startsWith("-") && !["-C", "-c"].includes(args[i - 1]),
-	);
-	const [command, ...rest] = start === -1 ? [] : args.slice(start);
-	const [first, second, third] = positionals(rest, []);
-	// 外部の人のコードを取り込むと、hook やテストを通じて実行されうる
-	const outside =
-		(["fetch", "pull"].includes(command) &&
-			(/:|^\.{0,2}\//.test(first ?? "") ||
-				rest.some((arg) => /\bpull\/\S+\/(head|merge)\b/.test(arg)))) ||
-		(command === "remote" &&
-			["add", "set-url"].includes(first) &&
-			second &&
-			third);
-	if (outside) return "外部のコードの取り込み";
-	if (command !== "push") return null;
-	if (rest.some((arg) => ["--all", "--mirror", "--branches"].includes(arg))) {
-		return "全ブランチのpush";
+	let i = 0;
+	while (args[i]?.startsWith("-")) {
+		if (args[i] === "-C") i += 2;
+		else if (args[i] === "--no-pager") i++;
+		else return "gitの設定を変えながらの操作";
 	}
-	if (rest.some((arg) => ["--tags", "--follow-tags"].includes(arg))) {
-		return "タグのpush";
+	const [command, ...rest] = args.slice(i);
+	if (command === "remote") {
+		return rest.every((arg) => /^(-v|show|get-url|origin)$/.test(arg))
+			? null
+			: "リモートの変更";
 	}
-	const [, ...refspecs] = positionals(rest, ["-o", "--push-option"]);
-	const targets = refspecs.map((ref) =>
-		branchName(ref.replace(/^\+/, "").split(":").pop()),
-	);
-	if (targets.includes("main")) return "mainへのpush";
+	// ほかの人のPRを取り込むと、このhookごと入れ替わる
 	if (
-		refspecs.includes("tag") ||
-		targets.some((t) => /^(refs\/)?tags\/|^v?\d+\.\d+/.test(t))
+		/^(fetch|pull)$/.test(command) &&
+		rest.some((arg) => /\bpull\//.test(arg))
 	) {
-		return "タグのpush";
+		return "ほかの人のPRの取り込み";
 	}
-	// 省略や変数の送り先は、実行するまで分からない。名前だと分かるものだけを通す
-	const clear = targets.every((t) => t !== "HEAD" && /^\w[\w./-]*$/.test(t));
-	return targets.length > 0 && clear
+	if (command !== "push") {
+		return GIT_SAFE.has(command) ? null : `gitの${command}`;
+	}
+	const known = /^(-u|--set-upstream|-n|--dry-run|--force-with-lease)$/;
+	const [remote, refspec, ...more] = rest.filter((arg) => !known.test(arg));
+	const target = (refspec ?? "")
+		.split(":")
+		.pop()
+		.replace(/^refs\/heads\//, "");
+	// 送り先には必ず / を含める。含まない名前は、main やタグ (v1.0.5) と見分けられない
+	const branch =
+		remote === "origin" &&
+		more.length === 0 &&
+		/^\w[\w./-]*(:\w[\w./-]*)?$/.test(refspec ?? "") &&
+		/^\w[\w.-]*(\/\w[\w.-]*)+$/.test(target) &&
+		!/^(refs|tags|heads|remotes)\//.test(target);
+	return branch
 		? null
-		: "送り先のブランチ名を書かないpush (git push origin <ブランチ名> なら実行できます)";
+		: "mainやタグ、または送り先が決まらないpush (git push origin <名前>/<内容> の形なら実行できます)";
+}
+
+function ghApi(args) {
+	const unknown = "読み切れないgh api";
+	const methods = [];
+	const paths = [];
+	let sends = false;
+	for (let i = 0; i < args.length; i++) {
+		const inline = args[i].match(/^(--[\w-]+)=(.*)$/s);
+		const flag = inline?.[1] ?? args[i];
+		if (!flag.startsWith("-")) {
+			paths.push(flag);
+			continue;
+		}
+		if (!Object.hasOwn(API_FLAGS, flag)) return unknown;
+		const kind = API_FLAGS[flag];
+		if (kind === null) continue;
+		const value = inline?.[2] ?? args[++i] ?? "";
+		if (kind === "method") methods.push(value.toUpperCase());
+		if (kind === "field") sends = true;
+		if (kind === "header" && !/^accept:/i.test(value)) return unknown;
+	}
+	if (paths.length !== 1 || methods.length > 1) return unknown;
+	const method = methods[0] ?? (sends ? "POST" : "GET");
+	if (/graphql/.test(paths[0])) {
+		return "GraphQL (読むだけなら REST か gh pr view を使ってください)";
+	}
+	if (method === "GET") return null;
+	const path = paths[0].match(
+		/^\/?repos\/(?:\{owner\}\/\{repo\}|user6m\/home-pruner)\/(.+)$/,
+	)?.[1];
+	return API_WRITES.some((allowed) => allowed.test(`${method} ${path}`))
+		? null
+		: "GitHubのマージ、公開、設定などの書き込み";
 }
 
 function gh(args) {
-	const [group, action] = positionals(args, [
-		"-R",
-		"--repo",
-		"--hostname",
-		"-X",
-		"--method",
-		"-H",
-		"--header",
-		"-q",
-		"--jq",
-		"-t",
-		"--template",
-	]);
-	const reads = ["list", "view", "download", "status", "diff", "checks"];
-	if (group === "pr" && action === "merge") return "PRのマージ";
-	if (group === "pr" && action === "checkout") return "外部のコードの取り込み";
-	if (group === "run" && ["rerun", "cancel", "delete"].includes(action)) {
-		return "ワークフローの再実行や取り消し";
-	}
-	if (group === "workflow" && !reads.includes(action)) {
-		return "ワークフローの実行";
-	}
-	if (group === "release" && !reads.includes(action)) return "リリース";
-	if (
-		["secret", "variable", "ruleset", "repo"].includes(group) &&
-		!["check", "clone", ...reads].includes(action)
-	) {
-		return "リポジトリの設定の変更";
-	}
-	if (
-		(group === "label" && !reads.includes(action)) ||
-		(["issue", "pr"].includes(group) &&
-			["create", "edit"].includes(action) &&
-			args.some((arg) => /^(-l|--(add-|remove-)?label)/.test(arg)))
-	) {
-		return "ラベルの変更";
-	}
-	if (group !== "api") return null;
-	const path = args
-		.map((arg) => arg.replace(/^https:\/\/api\.github\.com/, ""))
-		.find((arg) => /^\/?(repos\/|graphql$)/.test(arg));
-	if (!path) return null;
-	const fields = args.join(" ");
-	const sends = args.some((arg) =>
-		/^(-f|-F|--field|--raw-field|--input)/.test(arg),
+	if (args.length === 0 || args[0] === "--version") return null;
+	const [group, action, ...rest] = args;
+	if (group === "api") return ghApi(args.slice(1));
+	if (!GH_SAFE[group]?.has(action)) return `gh ${group} ${action ?? ""}`.trim();
+	if (group === "auth" && rest.length > 0) return "ログイン情報の表示";
+	const writes = /^(create|edit|comment|ready|close|reopen)$/.test(action);
+	// 既定のリポジトリ以外は、-R=... や -Ro/r のような書き方も含めて止める
+	const elsewhere = rest.some(
+		(arg, i) =>
+			/^(-R|--repo)/.test(arg) &&
+			!(
+				arg === "--repo=user6m/home-pruner" ||
+				(/^(-R|--repo)$/.test(arg) && rest[i + 1] === "user6m/home-pruner")
+			),
 	);
-	if (path.endsWith("graphql")) {
-		// ファイルや標準入力から渡すと、中身を確かめられない
-		return /\bmutation\b|=@|--input/.test(fields)
-			? "GraphQLでの書き込み"
-			: null;
-	}
-	const method = option(args, "-X", "--method") ?? (sends ? "POST" : "GET");
-	return rest(path.split("?")[0], method.toUpperCase(), args);
+	return writes && elsewhere ? "ほかのリポジトリへの書き込み" : null;
 }
 
-function curl(args) {
-	const url = args.find((arg) =>
-		/^https:\/\/(api\.github\.com|registry\.npmjs\.org)\//.test(arg),
-	);
-	if (!url) return null;
-	const sends = args.some((arg) => /^(-d|--data|--json|-T|--upload)/.test(arg));
-	const method = (
-		option(args, "-X", "--request") ?? (sends ? "POST" : "GET")
-	).toUpperCase();
-	if (url.includes("registry.npmjs.org")) {
-		return method === "GET" ? null : "npm レジストリの操作";
+function check({ words, dynamic }) {
+	const start = words.findIndex((word) => !/^\w+=/.test(word));
+	const settings = start === -1 ? words : words.slice(0, start);
+	if (settings.some((word) => SENSITIVE.test(word))) {
+		return "GitHubやgitのログイン先を変える操作";
 	}
-	const path = url.replace("https://api.github.com", "").split("?")[0];
-	if (path === "/graphql") return "GraphQLでの書き込み";
-	return rest(path, method, args);
-}
-
-/** GitHub の REST API への書き込み */
-function rest(path, method, args) {
-	if (method === "GET") return null;
-	const fields = args.join(" ");
-	if (/\/pulls\/[^/]+\/merge$|\/ccr\/auto_merge$/.test(path)) {
-		return "PRのマージ";
+	if (start === -1) return null;
+	if (dynamic.includes(start)) return UNREADABLE;
+	const program = words[start]
+		.split(/[\\/]/)
+		.pop()
+		.toLowerCase()
+		.replace(/\.(exe|cmd|bat|ps1)$/, "");
+	const args = words.slice(start + 1);
+	if (INERT.has(program)) return null;
+	if (LAUNCHERS.has(program)) return "ほかのコマンドを挟んだ操作";
+	if (program === "node") {
+		return /^[^-].*\.m?js$/.test(args[0] ?? "")
+			? null
+			: "ほかのコマンドを挟んだ操作";
 	}
-	if (/\/merges$/.test(path)) return "ブランチのマージ";
-	if (/\/dispatches$/.test(path)) return "ワークフローの実行";
-	if (/\/pending_deployments$|\/deployment_protection_rule$/.test(path)) {
-		return "公開の承認";
-	}
-	if (/\/actions\/(runs|jobs)\//.test(path)) {
-		return "ワークフローの再実行や取り消し";
-	}
-	if (/\/releases(\/|$)/.test(path)) return "リリース";
-	if (/\/git\/refs\/heads\/main$/.test(path)) return "mainの書き換え";
-	if (/\/git\/refs(\/tags\/|$)/.test(path) && /tags\//.test(path + fields)) {
-		return "タグの作成や変更";
-	}
-	if (
-		/\/(rulesets|environments|secrets|variables|protection|permissions|hooks|keys|collaborators)(\/|$)/.test(
-			path,
-		) ||
-		/^\/?repos\/[^/]+\/[^/]+$/.test(path)
-	) {
-		return "リポジトリの設定の変更";
-	}
-	if (
-		/\/labels(\/|$)/.test(path) ||
-		args.some((arg) =>
-			/^(-f|-F|--field=|--raw-field=)?labels(\[\])?=/.test(arg),
-		)
-	) {
-		return "ラベルの変更";
-	}
-	if (/\/contents\//.test(path)) {
-		const branch = fields.match(
-			/\bbranch["']?\s*[=:]\s*["']?([^\s"',}]+)/,
-		)?.[1];
-		if (!branch || isMain(branch)) return "mainの書き換え";
-	}
-	return null;
-}
-
-/** 値を取るオプションとその値を除いた、位置で決まる引数 */
-function positionals(args, valued) {
-	const found = [];
-	for (let i = 0; i < args.length; i++) {
-		if (valued.includes(args[i])) i++;
-		else if (!args[i].startsWith("-")) found.push(args[i]);
-	}
-	return found;
-}
-
-function option(args, ...names) {
-	for (const [i, arg] of args.entries()) {
-		if (names.includes(arg)) return args[i + 1] ?? "";
-		const match = names.find((n) =>
-			n.startsWith("--") ? arg.startsWith(`${n}=`) : arg.startsWith(n),
+	if (!SENSITIVE.test(words.join(" "))) return null;
+	if (dynamic.length > 0) return UNREADABLE;
+	if (program === "git") return git(args);
+	if (program === "gh") return gh(args);
+	if (program === "orca" && args[0] === "orchestration") return null;
+	if (/^(npm|pnpm|yarn|npx|bun|bunx|corepack)$/.test(program)) {
+		const owner = args.some(
+			(arg) =>
+				NPM_OWNER_ONLY.test(arg) || (/\s/.test(arg) && SENSITIVE.test(arg)),
 		);
-		if (match) return arg.slice(match.length).replace(/^=/, "");
+		return owner ? "npmへの公開" : null;
 	}
-	return undefined;
+	return `${program}を通した、GitHubか公開に触れる操作`;
 }
 
-function branchName(ref) {
-	return ref.replace(/^(refs\/)?heads\//, "");
+/** @returns 止めるべき操作ならその名前、問題なければ null */
+export function blockedCommand(command, shell = "bash") {
+	// g"h" や g\h のように分けた書き方も、つなげて調べる
+	const joined = command.replace(/["'`\\^]/g, "");
+	if (!SENSITIVE.test(joined) && !SENSITIVE.test(command)) {
+		return hidesProgram(command, shell) ? UNREADABLE : null;
+	}
+	try {
+		for (const part of split(command, shell)) {
+			const found = check(part);
+			if (found) return found;
+		}
+		return null;
+	} catch (error) {
+		if (error instanceof Unreadable) return UNREADABLE;
+		throw error;
+	}
 }
 
-function isMain(branch) {
-	return branchName(branch) === "main";
+/** GitHub の MCP ツール。読むものと、PRやIssueへの書き込みだけを通す */
+export function blockedTool(tool) {
+	const [, server, name] = tool.match(/^mcp__(.+?)__(.+)$/) ?? [];
+	if (!name) return null;
+	if (/merge_pull_request|auto_merge/.test(name)) return "PRのマージ";
+	if (!/github/i.test(server)) return null;
+	return /^(get|list|search)_|_read$|^(create_pull_request|update_pull_request|issue_write|add_issue_comment|create_branch)$/.test(
+		name,
+	)
+		? null
+		: "GitHubの書き込み";
 }

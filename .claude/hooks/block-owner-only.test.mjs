@@ -1,166 +1,249 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
-import {
-	blockedOperation,
-	blockedPowerShell,
-	blockedTool,
-} from "./owner-only.mjs";
+import { blockedCommand, blockedTool } from "./owner-only.mjs";
+
+const REPO = "repos/{owner}/{repo}";
 
 const BLOCKED = [
 	// マージと承認
 	"gh pr merge 12 --squash",
 	"gh pr -R o/r merge 12",
+	"gh.exe pr merge 12",
+	"/usr/bin/gh pr merge 12",
+	"cd . && gh pr merge 12",
+	"gh pr view 12; gh pr merge 12",
+	"gh pr review 12 --approve",
+	"gh api -X PUT repos/user6m/home-pruner/pulls/12/merge",
+	`gh api ${REPO}/pulls/12/merge --method=PUT`,
+	`gh api -XPUT ${REPO}/pulls/12/merge`,
+	`gh api -X GET -X PUT ${REPO}/pulls/12/merge`,
+	`gh api ${REPO}/merges -f base=main -f head=claude/x`,
+	`gh api -X POST ${REPO}/actions/runs/1/pending_deployments`,
+	"gh api graphql -f query='mutation { mergePullRequest }'",
+	"gh api graphql -F query=@m.graphql",
+	"curl -X PUT https://api.github.com/repos/o/r/pulls/12/merge",
+	// 中身が決まらない、または隠れた書き方
+	"P=merge; gh pr $P 12",
+	'gh pr "$ACTION" 12',
+	"A=g; B=h; $A$B pr merge 12",
+	"\u0024{CMD} pr merge 12",
+	"$'\\x67h' pr merge 12",
+	"g\\h pr merge 12",
+	'g"h" pr merge 12',
 	'bash -c "gh pr merge 12"',
 	"bash <<'EOF'\ngh pr merge 12\nEOF",
 	"cat <<'EOF' | bash\ngh pr merge 12\nEOF",
+	"cat steps.txt | bash",
 	'echo "$(gh pr merge 12)"',
+	"echo `gh pr merge 12`",
+	"echo 'gh pr merge 12' | sh",
 	"echo 12 | xargs -I {} gh pr merge {}",
-	"gh api -X PUT repos/o/r/pulls/12/merge",
-	"gh api repos/o/r/pulls/12/merge --method=PUT",
-	"curl -X PUT https://api.github.com/repos/o/r/pulls/12/merge",
-	"gh api -X POST repos/o/r/actions/runs/1/pending_deployments",
-	"gh api graphql -f query='mutation { mergePullRequest }'",
-	"gh api graphql -F query=@m.graphql",
+	'eval "gh pr merge 12"',
+	"eval $STEPS",
+	"(gh pr merge 12)",
+	"if true; then gh pr merge 12; fi",
+	"timeout 9 gh pr merge 12",
+	"gh pr merge 12 &",
+	'node -e "require(`child_process`).execSync(`gh pr merge 12`)"',
+	'pnpm exec sh -c "gh pr merge 12"',
+	"git $SUB origin main",
+	// main とタグ
+	"git push",
+	"git push origin",
+	"git push origin main",
+	"git push --dry-run origin HEAD:main",
+	"git push origin HEAD:refs/heads/main",
+	"git push origin +claude/x:main",
+	"git push origin HEAD",
+	"git push origin claude/x main",
+	"git push origin :claude/x",
+	"git push origin --delete claude/x",
+	"git push --all origin",
+	"git push --mirror",
+	"git push --tags origin",
+	"git push --follow-tags origin claude/x",
+	"git push origin v1.0.5",
+	"git push origin claude/x:refs/tags/v1.0.5",
+	"git push origin tags/v1.0.5",
+	"git push https://github.com/user6m/home-pruner claude/x",
+	"git push origin claude/x:$TARGET",
+	"git -C ../home-pruner push origin main",
+	"git -c alias.x=push x origin main",
+	"git config alias.x push",
+	"git remote set-url origin https://example.com/x.git",
+	`gh api -X PATCH ${REPO}/git/refs/heads/main -f sha=abc`,
+	`gh api -X PUT ${REPO}/contents/a.txt -f message=x`,
+	`gh api ${REPO}/git/refs -f ref=refs/tags/v1.0.5 -f sha=abc`,
 	// npm への公開とリリース
 	"npm publish",
 	"npm publish --access public",
-	"pnpm publish --no-git-checks",
+	"npm publish --dry-run",
+	"npm.cmd publish",
 	"cd dist && npm publish",
 	"npx -y pnpm@10.29.3 publish",
 	"pnpm -C app publish",
-	"pnpm exec npm publish",
-	"npm.cmd publish",
+	"npm stage approve 1",
 	"npm unpublish @o/p@1.0.0",
 	"npm dist-tag add @o/p@1.0.0 latest",
-	"npm publish --dry-run false",
 	"npx release-it",
 	"curl -X PUT https://registry.npmjs.org/@o%2fp -d @a.json",
 	"gh release create v1.0.5",
-	"gh api repos/o/r/releases -f tag_name=v1.0.5",
-	"git push origin v1.0.5",
-	"git push origin refs/tags/v1.0.5",
-	"git push origin tag v1.0.5",
-	"git push --tags origin",
-	"git push --follow-tags origin claude/x",
-	"gh api repos/o/r/git/refs -f ref=refs/tags/v1.0.5 -f sha=abc",
-	// ワークフローと設定
+	`gh api ${REPO}/releases -f tag_name=v1.0.5`,
+	// ワークフロー、設定、ログイン
 	"gh workflow run release.yml",
 	"gh run rerun 2",
-	"gh api -X POST repos/o/r/actions/runs/2/rerun-failed-jobs",
-	"gh api -X DELETE repos/o/r/rulesets/1",
-	"gh api -X PATCH repos/o/r -F allow_auto_merge=true",
+	`gh api -X POST ${REPO}/actions/runs/2/rerun-failed-jobs`,
+	`gh api -X DELETE ${REPO}/rulesets/1`,
+	"gh api -X PATCH repos/user6m/home-pruner -F allow_auto_merge=true",
 	"gh secret set NPM_TOKEN",
 	"gh repo edit --visibility private",
-	// 着手の許可はラベルで行うので、自分では付けない
-	"gh label create auto-dev",
-	"gh issue edit 3 --add-label auto-dev",
-	"gh issue create -t x -b y --label auto-dev",
-	"gh api repos/o/r/issues/3/labels -f 'labels[]=auto-dev'",
-	"gh api repos/o/r/issues -f title=x -f 'labels[]=auto-dev'",
-	// main への push と、送り先の分からない push
-	"git push origin main",
-	"git push origin HEAD:main",
-	"git push \\\n  origin main",
-	"git -C /repo push origin +topic:refs/heads/main && echo ok",
-	"git push",
-	"git push 2>&1 | tail -1",
-	"git checkout main && git push origin HEAD",
-	'git push origin "$BRANCH"',
-	"git push --all origin",
-	"git push origin '*:*'",
-	"(cd app; git push origin main)",
-	'git commit -m "$(cat <<\'EOF\'\n:) say "x\nEOF\n)" && git push origin main',
-	"gh api -X PUT repos/o/r/contents/a.md -f message=x",
-	// 外部のコード
-	"git fetch origin pull/12/head:x",
-	"gh pr checkout 12",
-	"git remote add other https://github.com/other/repo",
-	"git fetch https://github.com/other/repo",
+	"gh auth token",
+	"gh auth status --show-token",
+	"gh auth switch",
+	"GH_CONFIG_DIR=/other gh pr view 1",
+	"export GH_TOKEN=x",
+	"GIT_CONFIG_COUNT=1 git fetch origin",
+	"GIT_SSH_COMMAND=x git push origin claude/x",
+	"gh issue comment 1 -R other/repo -b hi",
+	"gh api -X POST repos/other/repo/issues/1/comments -f body=hi",
+	"git credential fill",
+	// ほかの人のコードの取り込み
+	"gh pr checkout 63",
+	"git fetch origin pull/63/head",
+	"git fetch origin refs/pull/63/head:x/y && git checkout x/y",
 ];
+
 const ALLOWED = [
-	"git push -u origin claude/auto-main-menu",
-	"git push origin claude/release-v1.0.5",
-	"git push origin HEAD:claude/x",
+	// 読み取り
+	"gh pr view 12 --json title,body",
+	"gh pr checks 12",
+	"gh run list --limit 5 | head -3",
+	`gh api ${REPO}/pulls/12/files --paginate --jq '.[] | select(.status != "removed") | .filename'`,
+	`gh api "${REPO}/issues?state=open&per_page=100"`,
+	`gh api -X GET ${REPO}/issues -f state=open`,
+	"gh issue list -R other/repo",
+	"gh auth status",
+	"git remote -v",
+	"git log --grep 'pull/63/head'",
+	"git log --grep push --oneline",
+	"git fetch origin main 2>&1 | tail -3",
+	// 自動開発で行う書き込み
+	"git push origin claude/auto-20261226-help",
+	"git push -u origin claude/auto-20261226-help 2>&1",
 	"git push --dry-run origin HEAD:refs/heads/claude/auto-check",
-	"git fetch origin main && git merge origin/main",
-	"git commit -m 'npm publish を止める' # don't",
-	"cat > a.md <<'EOF'\nnpm publish\ngit push origin main\nEOF\necho done",
-	"grep -rn 'npm publish' docs",
-	"npm pack --dry-run",
-	"npm view @o/p version",
-	"pnpm install --frozen-lockfile && pnpm typecheck && pnpm lint:ci && pnpm test",
-	"npx pnpm@10.29.3 test:e2e",
-	"gh pr create --draft --title 'fix: issue-1 : x' --body-file b.md",
-	"gh pr view 12 --json body",
-	"gh run view 1 --log-failed",
-	"gh release list",
-	"gh api repos/o/r/pulls/12",
-	"gh api repos/o/r/issues/12/comments -f body='labels=x gh pr merge'",
-	"gh api repos/o/r/issues -f title=x -f body=y",
-	"gh api -X POST repos/o/r/pulls/12/ccr/ready_for_review",
-	"git remote -v && git fetch -q origin main claude/x",
-	"for i in $(seq 3); do echo $((i + 1)); done",
+	"git push --force-with-lease origin user6m/auto-dev",
+	"gh pr create --draft --title 'fix: issue-3 : x' --body-file .auto-dev/pr.md",
+	"gh pr ready 12",
+	"gh pr ready 12 --undo",
+	`gh api ${REPO}/issues/3/comments -F body=@a.md`,
+	`gh api -X POST ${REPO}/issues/3/labels -f 'labels[]=holding'`,
+	`gh api -X PATCH ${REPO}/issues/3 -f state=closed`,
+	"node .claude/skills/auto-dev/scripts/post.mjs comment 3 chair .auto-dev/a.md",
+	"orca orchestration send --subject 'PR 12 を push しました' --body 'マージ待ちです'",
+	// ふだんの開発
+	"npx pnpm@10.29.3 install --frozen-lockfile",
+	"pnpm typecheck && pnpm lint:ci && pnpm test",
+	"pnpm test publish.test.ts",
+	"npm view @user6m/home-pruner version",
+	"git commit -m 'docs: issue-3 : Explain how to publish'",
+	"git commit -F .auto-dev/message.txt",
+	"GIT_AUTHOR_NAME=a GIT_COMMITTER_NAME=a git commit -F .auto-dev/message.txt",
+	"git add src/push.ts",
+	"grep -rn 'gh pr merge' docs",
+	"echo 'npm publish はオーナーが行う'",
+	"# push する前に確かめる\npnpm test",
+	"for f in a b; do echo $f; done",
+	'F="$(date +%F)"; echo $F',
+	"cat > x.md <<'EOF'\n$HOME と \u0024{x} を書く\nEOF",
+	'awk "{print \\$1}" a.txt',
+	"NODE_ENV=test node dist/main.js --help",
+	"rm -rf dist",
 ];
 
 describe("Bash", () => {
 	test.each(BLOCKED)("止める: %s", (command) => {
-		expect(blockedOperation(command)).toBeTruthy();
+		expect(blockedCommand(command)).not.toBeNull();
 	});
-	test.each(ALLOWED)("通す: %s", (command) => {
-		expect(blockedOperation(command)).toBeNull();
+	test.each(ALLOWED)("止めない: %s", (command) => {
+		expect(blockedCommand(command)).toBeNull();
 	});
-	test.each(['echo "a', "echo $(ls", "cat <<EOF\nx", "echo 'a"])(
-		"読みきれなければ例外にして、hook に止めさせる: %s",
-		(command) => {
-			expect(() => blockedOperation(command)).toThrow();
-		},
-	);
 });
 
 describe("PowerShell", () => {
 	test.each([
 		"gh pr merge 12",
+		"GH.EXE pr merge 12",
+		"& gh pr merge 12",
+		"& $cmd pr merge 12",
+		"$a = 'gh'; & $a pr merge 12",
+		"iex $steps",
+		"powershell -EncodedCommand ZwBoAA==",
+		"g`h pr merge 12",
 		"npm publish",
-		"git -C x pu`sh origin main",
-		"& gh.exe pr view 1",
+		"git push origin main",
+		"git push origin HEAD:main; if ($?) { echo ok }",
+		"$env:GH_TOKEN = 'x'",
+		"Start-Process gh -ArgumentList 'pr','merge','12'",
 		"Invoke-RestMethod https://api.github.com/repos/o/r/merges -Method Post",
 	])("止める: %s", (command) => {
-		expect(blockedPowerShell(command)).toBeTruthy();
+		expect(blockedCommand(command, "powershell")).not.toBeNull();
 	});
-	test.each(["git status", "pnpm test", "Get-ChildItem src"])(
-		"通す: %s",
-		(command) => {
-			expect(blockedPowerShell(command)).toBeNull();
-		},
-	);
+	test.each([
+		"gh pr view 12",
+		"git push origin claude/auto-20261226-help",
+		"Get-Content C:\\work\\a.md | Select-String push",
+		"$x = Get-Date; Write-Output $x",
+		"npx pnpm@10.29.3 test",
+	])("止めない: %s", (command) => {
+		expect(blockedCommand(command, "powershell")).toBeNull();
+	});
 });
 
-test("GitHub の MCP ツールは、マージ、main への書き込み、ラベルの変更を止める", () => {
-	expect(blockedTool("mcp__github__merge_pull_request", {})).toBeTruthy();
-	expect(blockedTool("mcp__github__create_or_update_file", {})).toBeTruthy();
-	expect(
-		blockedTool("mcp__github__push_files", { branch: "main" }),
-	).toBeTruthy();
-	expect(
-		blockedTool("mcp__github__issue_write", { labels: ["auto-dev"] }),
-	).toBeTruthy();
-	expect(
-		blockedTool("mcp__github__push_files", { branch: "claude/x" }),
-	).toBeNull();
+describe("MCPツール", () => {
+	test.each([
+		"mcp__github__merge_pull_request",
+		"mcp__plugin_github_github__enable_pr_auto_merge",
+		"mcp__github__push_files",
+		"mcp__github__create_or_update_file",
+		"mcp__github__actions_run_trigger",
+		"mcp__github__create_release",
+	])("止める: %s", (tool) => {
+		expect(blockedTool(tool)).not.toBeNull();
+	});
+	test.each([
+		"mcp__github__get_file_contents",
+		"mcp__github__pull_request_read",
+		"mcp__github__create_pull_request",
+		"mcp__terminal__try_home_pruner",
+		"mcp__docs__update",
+	])("止めない: %s", (tool) => {
+		expect(blockedTool(tool)).toBeNull();
+	});
 });
 
-test("hook として呼ぶと、止める操作と壊れた入力は終了コード 2 になる", () => {
+describe("hookの終了コード", () => {
 	const run = (input) =>
 		spawnSync(
 			process.execPath,
-			[fileURLToPath(new URL("block-owner-only.mjs", import.meta.url))],
-			{ input },
-		).status;
-	const call = (tool, command) =>
-		JSON.stringify({ tool_name: tool, tool_input: { command } });
-	expect(run(call("Bash", "npm publish"))).toBe(2);
-	expect(run(call("PowerShell", "npm publish"))).toBe(2);
-	expect(run(call("Bash", "git status"))).toBe(0);
-	expect(run("{")).toBe(2);
+			[fileURLToPath(new URL("./block-owner-only.mjs", import.meta.url))],
+			{ input, encoding: "utf8" },
+		);
+	const call = (tool_name, command) =>
+		run(JSON.stringify({ tool_name, tool_input: { command } }));
+
+	test("止める操作は、理由を示して 2 で終わる", () => {
+		for (const tool of ["Bash", "PowerShell", "Monitor"]) {
+			const { status, stderr } = call(tool, "gh pr merge 1");
+			expect(status).toBe(2);
+			expect(stderr).toContain("止めました");
+		}
+	});
+	test("問題のない操作は 0 で終わる", () => {
+		expect(call("Bash", "git status").status).toBe(0);
+	});
+	test("入力を読めないときも止める", () => {
+		expect(run("{").status).toBe(2);
+		expect(run("{}").status).toBe(2);
+	});
 });

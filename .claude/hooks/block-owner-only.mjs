@@ -1,22 +1,22 @@
-// オーナーの承認の代わりになる操作を、Claude が実行する前に止める PreToolUse hook。判定は owner-only.mjs。
-import {
-	blockedOperation,
-	blockedPowerShell,
-	blockedTool,
-} from "./owner-only.mjs";
+// オーナーだけが行う操作を、Claude が実行する前に止める PreToolUse hook。判定は owner-only.mjs。
+import { blockedCommand, blockedTool } from "./owner-only.mjs";
+
+const SHELLS = { Bash: "bash", Monitor: "bash", PowerShell: "powershell" };
 
 try {
 	let raw = "";
 	for await (const chunk of process.stdin) raw += chunk;
 	const { tool_name: tool, tool_input: input } = JSON.parse(raw);
-	const judge = {
-		Bash: () => blockedOperation(input.command),
-		PowerShell: () => blockedPowerShell(input.command),
-	}[tool];
-	const operation = judge ? judge() : blockedTool(tool, input);
+	const operation = SHELLS[tool]
+		? blockedCommand(input.command ?? "", SHELLS[tool])
+		: blockedTool(tool);
 	if (operation) {
 		console.error(
-			`止めました: ${operation}。オーナーだけが行う操作です。別の方法で実行しようとせず、必要ならオーナーに依頼してください (docs/AUTO_DEV.md)。`,
+			[
+				`止めました: ${operation}。`,
+				"マージ、公開、mainやタグへのpush、設定の変更はオーナーだけが行います。別の方法を探さず、オーナーに頼んでください (docs/AUTO_DEV.md)。",
+				"それ以外の操作なら、変数、$( )、ヒアドキュメントを使わず、1つずつ単純な形で実行してください。長い文章はファイルに書き、git commit -F や post.mjs で渡してください。",
+			].join("\n"),
 		);
 		process.exitCode = 2;
 	}

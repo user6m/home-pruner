@@ -1,0 +1,8 @@
+{
+	"mcpServers": {
+		"terminal": {
+			"command": "node",
+			"args": ["scripts/terminal-mcp.mjs"]
+		}
+	}
+}

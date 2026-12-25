@@ -3,21 +3,48 @@
 	"permissions": {
 		"deny": [
 			"Bash(gh pr merge *)",
-			"Bash(npm publish)",
-			"Bash(pnpm publish)",
-			"mcp__github__merge_pull_request",
-			"mcp__github__enable_pr_auto_merge"
+			"PowerShell(gh pr merge *)",
+			"Bash(gh workflow run *)",
+			"PowerShell(gh workflow run *)",
+			"Bash(gh release create *)",
+			"PowerShell(gh release create *)",
+			"Bash(git push * main)",
+			"PowerShell(git push * main)",
+			"Bash(git push *:main)",
+			"PowerShell(git push *:main)",
+			"Bash(git push *:refs/heads/main)",
+			"PowerShell(git push *:refs/heads/main)",
+			"Bash(npm publish *)",
+			"PowerShell(npm publish *)",
+			"Bash(pnpm publish *)",
+			"PowerShell(pnpm publish *)",
+			"Bash(npm stage approve *)",
+			"PowerShell(npm stage approve *)",
+			"mcp__*__merge_pull_request",
+			"mcp__*__enable_pr_auto_merge"
 		]
 	},
+	"enabledMcpjsonServers": ["terminal"],
 	"hooks": {
 		"PreToolUse": [
 			{
-				"matcher": "Bash|PowerShell|mcp__.*(merge_pull_request|auto_merge|run_workflow|actions_run_trigger|rerun_|push_files|create_or_update_file|delete_file|issue_write|create_issue|update_issue).*",
+				"matcher": "Bash|PowerShell|Monitor|mcp__.*",
 				"hooks": [
 					{
 						"type": "command",
 						"command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/block-owner-only.mjs || exit 2",
 						"timeout": 15
+					}
+				]
+			}
+		],
+		"SessionStart": [
+			{
+				"matcher": "compact",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "cat \"$CLAUDE_PROJECT_DIR\"/.auto-dev/state.json 2>/dev/null || true"
 					}
 				]
 			}

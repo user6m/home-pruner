@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 concurrency:
   group: pr-gate-${{ github.event.pull_request.number }}
@@ -27,4 +28,6 @@ jobs:
           persist-credentials: false
 
       - name: Check the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: node scripts/pr-gate.mjs

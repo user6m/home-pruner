@@ -1,14 +1,13 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
-import { deletionFiles, problems } from "./pr-gate.mjs";
+import { deletionFiles, linkedIssue, problems } from "./pr-gate.mjs";
 
-const manifest = { name: "x", version: "1.0.4", files: ["dist"] };
+const MARK = "<!-- auto-dev -->";
 const pull = (changes = {}) => ({
 	branch: "claude/auto-20270104-keys",
 	title: "fix: issue-70 : Fix something",
-	body: "Closes #70",
+	body: `Closes #70\n${MARK}`,
 	files: ["src/modules/config.ts", "src/modules/config.test.ts"],
-	manifests: { before: manifest, after: manifest },
 	...changes,
 });
 const DELETION = {
@@ -54,16 +53,27 @@ describe("自動開発のPR", () => {
 	test("決まりを守っていれば通す", () => {
 		expect(problems(pull())).toEqual([]);
 	});
-	test("題名と Closes を確かめる", () => {
-		expect(problems(pull({ title: "fix: something" }))[0]).toMatch("題名");
-		expect(problems(pull({ body: "#70 への対応" }))[0]).toMatch("Closes #70");
-		expect(problems(pull({ body: "Closes #701" }))[0]).toMatch("Closes #70");
+	test("題名と Closes に、同じ番号を求める", () => {
+		expect(linkedIssue(pull())).toBe(70);
+		for (const change of [
+			{ title: "fix: something" },
+			{ body: "#70 への対応" },
+			{ body: "Closes #701" },
+		]) {
+			expect(linkedIssue(pull(change))).toBeNull();
+			expect(problems(pull(change))[0]).toMatch("Closes");
+		}
+	});
+	test("post.mjs で作っていないPRを止める", () => {
+		expect(problems(pull({ body: "Closes #70" }))[0]).toMatch("目印");
 	});
 	test.each([
 		".github/workflows/release.yml",
 		".claude/settings.json",
 		"scripts/pr-gate.mjs",
-		"scripts/pr-gate.test.mjs",
+		"scripts/auto-dev/post.mjs",
+		"docs/AUTO_DEV_GATES.md",
+		".mcp.json",
 		"package.json",
 		"pnpm-lock.yaml",
 	])("変えてはいけないファイルを止める: %s", (file) => {
@@ -76,7 +86,7 @@ describe("自動開発のPR", () => {
 	});
 	test("削除に関わるなら、影響の説明を求める", () => {
 		const body = (text) =>
-			`Closes #70\n\n### 削除への影響\n${text}\n### 確認\nx`;
+			`Closes #70\n${MARK}\n### 削除への影響\n${text}\n### 確認\nx`;
 		expect(problems(pull(DELETION))[0]).toMatch("削除への影響");
 		expect(
 			problems(pull({ ...DELETION, body: body("<!-- 書く -->\n") }))[0],
@@ -84,38 +94,6 @@ describe("自動開発のPR", () => {
 		expect(
 			problems(pull({ ...DELETION, body: body("対象は変わらない") })),
 		).toEqual([]);
-	});
-});
-
-describe("リリースのPR", () => {
-	const release = (changes = {}) =>
-		pull({
-			branch: "claude/release-v1.0.5",
-			title: "chore: release v1.0.5",
-			body: "",
-			files: ["package.json"],
-			manifests: { before: manifest, after: { ...manifest, version: "1.0.5" } },
-			...changes,
-		});
-	test("バージョンを上げるだけなら通す", () => {
-		expect(problems(release())).toEqual([]);
-	});
-	test("ほかの変更が混ざっていれば止める", () => {
-		expect(
-			problems(release({ files: ["package.json", "src/main.ts"] })),
-		).toHaveLength(1);
-		const after = { ...manifest, version: "1.0.5", files: ["src"] };
-		expect(
-			problems(release({ manifests: { before: manifest, after } })),
-		).toHaveLength(1);
-	});
-	test("バージョンが上がっていないか、ブランチ名と違えば止める", () => {
-		expect(
-			problems(release({ manifests: { before: manifest, after: manifest } })),
-		).toHaveLength(1);
-		expect(problems(release({ branch: "claude/release-v1.0.4" }))).toHaveLength(
-			2,
-		);
 	});
 });
 
