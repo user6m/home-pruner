@@ -10,30 +10,21 @@ jobs:
   check-version:
     runs-on: ubuntu-24.04
     outputs:
-      version_changed: ${{ steps.check.outputs.changed }}
+      release: ${{ steps.check.outputs.release }}
       version: ${{ steps.check.outputs.version }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Check if package.json version changed
+      # 依存関係の更新でも package.json は変わるので、公開していないバージョンのときだけ先へ進む
+      - name: Check whether this version is unreleased
         id: check
-        run: |
-          CURRENT_VERSION=$(node -p "require('./package.json').version")
-          git show "${{ github.event.before }}:package.json" > /tmp/prev-package.json 2>/dev/null || echo '{}' > /tmp/prev-package.json
-          PREV_VERSION=$(node -p "require('/tmp/prev-package.json').version || ''")
-
-          echo "version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
-          if [ "$CURRENT_VERSION" != "$PREV_VERSION" ]; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: node scripts/release-check.mjs
 
   build-and-test:
     needs: check-version
-    if: needs.check-version.outputs.version_changed == 'true'
+    if: needs.check-version.outputs.release == 'true'
     runs-on: ubuntu-24.04
 
     steps:
@@ -61,8 +52,8 @@ jobs:
       - name: Run tests
         run: pnpm test
 
-      - name: Build
-        run: pnpm build
+      - name: Build and check deletion in a temporary repository
+        run: pnpm test:e2e
 
   publish:
     needs: [check-version, build-and-test]
@@ -92,6 +83,12 @@ jobs:
       - name: Build
         run: pnpm build
 
+      # タグは「公開済み」の印。先に付けると、公開に失敗したときにやり直せなくなる
+      - name: Publish to npm
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       - name: Create and push tag
         env:
           VERSION: ${{ needs.check-version.outputs.version }}
@@ -100,11 +97,6 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -a "v$VERSION" -m "release v$VERSION"
           git push origin "v$VERSION"
-
-      - name: Publish to npm
-        run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Create GitHub Release
         env:

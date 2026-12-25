@@ -34,3 +34,6 @@ jobs:
 
       - name: Run tests
         run: pnpm test
+
+      - name: Build and check deletion in a temporary repository
+        run: pnpm test:e2e

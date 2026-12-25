@@ -1,0 +1,29 @@
+name: Auto dev watch
+
+# 週1回の自動開発が記録を残さずに止まったら、Issueでオーナーに知らせる (docs/AUTO_DEV.md)。
+# 運用ログのIssueが開いていない間は、稼働前か停止中とみなして何もしない。
+on:
+  schedule:
+    # 月曜 9:23 JST。自動開発は月曜 5:41 から
+    - cron: "23 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Look for the record of the last run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/watch-gate.mjs

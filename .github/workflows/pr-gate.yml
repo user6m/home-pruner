@@ -1,0 +1,30 @@
+name: PR gate
+
+# 削除に関わる変更かどうかを実行結果に示し、自動開発のPRが決まりを守っているかを確かめる (docs/AUTO_DEV.md)。
+# 本文を直したときにも判定し直すので、test.yml とは分けている。
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the pull request
+        run: node scripts/pr-gate.mjs
