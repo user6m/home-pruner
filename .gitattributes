@@ -1,0 +1,2 @@
+# Biome と CI は LF を前提にしている。Windows の自動変換で lint が落ちないようにする
+* text=auto eol=lf

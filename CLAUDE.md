@@ -1,5 +1,19 @@
 # CLAUDE.md
 
+## Commands
+
+```bash
+pnpm typecheck && pnpm lint:ci && pnpm test   # same checks as CI
+pnpm test:e2e     # builds, then deletes branches for real in a throwaway repository
+pnpm start:mock   # try the CLI by hand in a throwaway repository
+```
+
+This tool deletes local git branches. Never run `pnpm start` or `dist/main.js` inside this repository or any other real one. When a change affects what gets deleted or how, add a scenario to `scripts/deletion.e2e.mjs`.
+
+## Owner-only operations
+
+Merging, publishing to npm, pushing to `main` or tags, and changing repository settings are done by the owner only. A hook in `.claude/` blocks them; do not look for a way around it. It also blocks GitHub commands it cannot read, so run them one at a time, without variables, `$( )` or heredocs. The daily automated development is described in [docs/AUTO_DEV.md](docs/AUTO_DEV.md) (Japanese).
+
 ## Commit message / PR title convention
 
 Follow Conventional Commits, with the related issue number as a prefix:

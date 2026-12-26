@@ -1,0 +1,53 @@
+{
+	"$schema": "https://json.schemastore.org/claude-code-settings.json",
+	"permissions": {
+		"deny": [
+			"Bash(gh pr merge *)",
+			"PowerShell(gh pr merge *)",
+			"Bash(gh workflow run *)",
+			"PowerShell(gh workflow run *)",
+			"Bash(gh release create *)",
+			"PowerShell(gh release create *)",
+			"Bash(git push * main)",
+			"PowerShell(git push * main)",
+			"Bash(git push *:main)",
+			"PowerShell(git push *:main)",
+			"Bash(git push *:refs/heads/main)",
+			"PowerShell(git push *:refs/heads/main)",
+			"Bash(npm publish *)",
+			"PowerShell(npm publish *)",
+			"Bash(pnpm publish *)",
+			"PowerShell(pnpm publish *)",
+			"Bash(npm stage approve *)",
+			"PowerShell(npm stage approve *)",
+			"mcp__*__merge_pull_request",
+			"mcp__*__enable_pr_auto_merge"
+		]
+	},
+	"enabledMcpjsonServers": ["terminal"],
+	"hooks": {
+		"PreToolUse": [
+			{
+				"matcher": "Bash|PowerShell|Monitor|mcp__.*",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "node \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/block-owner-only.mjs || exit 2",
+						"timeout": 15
+					}
+				]
+			}
+		],
+		"SessionStart": [
+			{
+				"matcher": "compact",
+				"hooks": [
+					{
+						"type": "command",
+						"command": "cat \"$CLAUDE_PROJECT_DIR\"/.auto-dev/state.json 2>/dev/null || true"
+					}
+				]
+			}
+		]
+	}
+}

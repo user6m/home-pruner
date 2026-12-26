@@ -1,0 +1,29 @@
+name: Auto dev watch
+
+# 自動開発が始めた記録だけを残して止まっていたら、Issueでオーナーに知らせる (docs/AUTO_DEV.md)。
+# 記録がない日は、オーナーのPCが起動していなかっただけなので知らせない。
+on:
+  schedule:
+    # 毎日 14:23 JST
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Look for a run that never finished
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/auto-dev/watch.mjs

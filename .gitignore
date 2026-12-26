@@ -10,3 +10,7 @@ dist/
 
 # Test coverage
 coverage/
+
+# Automated development (local state, screenshots, drafts)
+.auto-dev/
+.claude/settings.local.json

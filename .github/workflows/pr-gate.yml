@@ -1,0 +1,37 @@
+name: PR gate
+
+# 削除に関わる変更かどうかを実行結果に示し、自動開発のPRが決まりを守っているかを確かめる (docs/AUTO_DEV.md)。
+# 本文を直したときにも判定し直すので、test.yml とは分けている。
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: pr-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      # 判定には main 側のスクリプトを使い、PR側のコードは取り出さない。PRが自分の判定を変えられないようにする
+      - name: Checkout the base branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
+      - name: Check the pull request
+        # 飛ばすのは、判定のスクリプトを初めて入れるPRの、元の main のコミットだけ。ほかでスクリプトがなければ失敗する
+        if: github.event.pull_request.base.sha != 'ebef0b6e0cbdafbd35a9f355db79f85a9fb62756'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/pr-gate.mjs
